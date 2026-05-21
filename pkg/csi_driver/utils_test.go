@@ -18,8 +18,6 @@ limitations under the License.
 package driver
 
 import (
-	"fmt"
-	"os"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -89,7 +87,6 @@ func TestExtractErrorFromGcsFuseErrorFile(t *testing.T) {
 		testCases := []struct {
 			name         string
 			errorMessage []byte
-			err          error
 			expectedCode codes.Code
 		}{
 			{
@@ -132,23 +129,11 @@ func TestExtractErrorFromGcsFuseErrorFile(t *testing.T) {
 				errorMessage: []byte("error that should be added to slo"),
 				expectedCode: codes.Internal,
 			},
-			{
-				name:         "internal error passed in",
-				errorMessage: []byte(""),
-				expectedCode: codes.Internal,
-				err:          fmt.Errorf("Some error that occurred trying to read the gcsfuse error file"),
-			},
-			{
-				name:         "no error",
-				errorMessage: []byte(""),
-				expectedCode: codes.OK,
-				err:          os.ErrNotExist,
-			},
 		}
 
 		for _, tc := range testCases {
 			t.Logf("test case: %s", tc.name)
-			actualCode, _ := extractErrorFromGcsFuseErrorFile(tc.errorMessage, tc.err)
+			actualCode, _ := extractErrorFromGcsFuseErrorFile(tc.errorMessage)
 			if actualCode != tc.expectedCode {
 				t.Errorf("Got value %v, but expected %v", actualCode, tc.expectedCode)
 			}
