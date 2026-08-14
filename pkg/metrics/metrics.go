@@ -291,6 +291,9 @@ func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch c
 		var LabelNames []string
 		var LabelValues []string
 		for _, label := range metric.GetLabel() {
+			if _, exists := c.constLabels[label.GetName()]; exists {
+				continue
+			}
 			LabelNames = append(LabelNames, label.GetName())
 			LabelValues = append(LabelValues, label.GetValue())
 		}
