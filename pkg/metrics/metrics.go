@@ -319,6 +319,45 @@ func ProcessMetricsData(metricsReader io.Reader) (map[string]*dto.MetricFamily, 
 	return metricFamilies, nil
 }
 
+func summaryQuantiles(s *dto.Summary) map[float64]float64 {
+	quantiles := make(map[float64]float64, len(s.GetQuantile()))
+	for _, q := range s.GetQuantile() {
+		if q != nil {
+			quantiles[q.GetQuantile()] = q.GetValue()
+		}
+	}
+	return quantiles
+}
+
+func histogramBuckets(h *dto.Histogram) map[float64]uint64 {
+	buckets := make(map[float64]uint64, len(h.GetBucket()))
+	for _, b := range h.GetBucket() {
+		if b != nil {
+			buckets[b.GetUpperBound()] = b.GetCumulativeCount()
+		}
+	}
+	return buckets
+}
+
+func newConstPrometheusMetric(desc *prometheus.Desc, metricType dto.MetricType, metric *dto.Metric, labelValues []string) (prometheus.Metric, error) {
+	switch metricType {
+	case dto.MetricType_COUNTER:
+		return prometheus.NewConstMetric(desc, prometheus.CounterValue, metric.GetCounter().GetValue(), labelValues...)
+	case dto.MetricType_GAUGE:
+		return prometheus.NewConstMetric(desc, prometheus.GaugeValue, metric.GetGauge().GetValue(), labelValues...)
+	case dto.MetricType_UNTYPED:
+		return prometheus.NewConstMetric(desc, prometheus.UntypedValue, metric.GetUntyped().GetValue(), labelValues...)
+	case dto.MetricType_SUMMARY:
+		s := metric.GetSummary()
+		return prometheus.NewConstSummary(desc, s.GetSampleCount(), s.GetSampleSum(), summaryQuantiles(s), labelValues...)
+	case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
+		h := metric.GetHistogram()
+		return prometheus.NewConstHistogram(desc, h.GetSampleCount(), h.GetSampleSum(), histogramBuckets(h), labelValues...)
+	default:
+		return nil, fmt.Errorf("unknown metric type: %v", metricType)
+	}
+}
+
 // emitMetricFamily iterates MetricFamily, converts metricFamily.Metric to prometheus.Metric, and emits the metric via the given chan.
 func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch chan<- prometheus.Metric) {
 	name := metricFamily.GetName()
@@ -366,52 +405,12 @@ func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch c
 			labelValues[i] = label.GetValue()
 		}
 
-		switch metricType {
-		case dto.MetricType_COUNTER:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.CounterValue, metric.GetCounter().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_GAUGE:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.GaugeValue, metric.GetGauge().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_UNTYPED:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.UntypedValue, metric.GetUntyped().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_SUMMARY:
-			quantiles := make(map[float64]float64, len(metric.GetSummary().GetQuantile()))
-			for _, q := range metric.GetSummary().GetQuantile() {
-				quantiles[q.GetQuantile()] = q.GetValue()
-			}
-			ch <- prometheus.MustNewConstSummary(
-				desc,
-				metric.GetSummary().GetSampleCount(),
-				metric.GetSummary().GetSampleSum(),
-				quantiles, labelValues...,
-			)
-
-		case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
-			buckets := make(map[float64]uint64, len(metric.GetHistogram().GetBucket()))
-			for _, b := range metric.GetHistogram().GetBucket() {
-				buckets[b.GetUpperBound()] = b.GetCumulativeCount()
-			}
-			ch <- prometheus.MustNewConstHistogram(
-				desc,
-				metric.GetHistogram().GetSampleCount(),
-				metric.GetHistogram().GetSampleSum(),
-				buckets, labelValues...,
-			)
-
-		default:
-			klog.Errorf("unknown metric type: %v", metricType)
+		promMetric, err := newConstPrometheusMetric(desc, metricType, metric, labelValues)
+		if err != nil {
+			klog.Errorf("failed to create const metric for %q: %v", name, err)
+			continue
 		}
+		ch <- promMetric
 	}
 }
 
