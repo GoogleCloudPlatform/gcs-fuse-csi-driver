@@ -197,3 +197,41 @@ func TestEmitMetricFamily(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitMetricFamilySkipsInvalidMetricWithoutPanic(t *testing.T) {
+	t.Parallel()
+
+	strPtr := func(s string) *string { return &s }
+	floatPtr := func(f float64) *float64 { return &f }
+	counterType := dto.MetricType_COUNTER
+	c := &metricsCollector{
+		constLabels: map[string]string{"volume_name": "vol-1"},
+	}
+	mf := &dto.MetricFamily{
+		Name: strPtr("fs_ops_count"),
+		Help: strPtr("ops count"),
+		Type: &counterType,
+		Metric: []*dto.Metric{
+			// Duplicate variable label name rejected by NewConstMetric: logged and skipped without panic.
+			{
+				Label: []*dto.LabelPair{
+					{Name: strPtr("fs_op"), Value: strPtr("Read")},
+					{Name: strPtr("fs_op"), Value: strPtr("Write")},
+				},
+				Counter: &dto.Counter{Value: floatPtr(1)},
+			},
+			{
+				Label:   []*dto.LabelPair{{Name: strPtr("fs_op"), Value: strPtr("Open")}},
+				Counter: &dto.Counter{Value: floatPtr(5)},
+			},
+		},
+	}
+
+	ch := make(chan prometheus.Metric, 4)
+	c.emitMetricFamily(mf, ch)
+	close(ch)
+
+	if got := len(ch); got != 1 {
+		t.Fatalf("expected 1 valid metric emitted, got %d", got)
+	}
+}
