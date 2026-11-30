@@ -130,7 +130,8 @@ func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
 		syscall.Close(mc.FileDescriptor)
 		return fmt.Errorf("failed to create the mount status pipe: %w", err)
 	}
-	cmd.ExtraFiles = []*os.File{os.NewFile(uintptr(mc.FileDescriptor), "/dev/fuse"), statusW}
+	fuseFile := os.NewFile(uintptr(mc.FileDescriptor), "/dev/fuse")
+	cmd.ExtraFiles = []*os.File{fuseFile, statusW}
 	cmd.Env = append(cmd.Environ(), fmt.Sprintf("%s=%d", gcsfuseStatusFDEnv, statusPipeFD))
 
 	// when the ctx.Done() is closed,
@@ -154,6 +155,9 @@ func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
 		err := cmd.Start()
 		// Close our copy of the write end, so that the status pipe reaches EOF when gcsfuse exits.
 		statusW.Close()
+		// Close fuseFile via *os.File.Close (not syscall.Close) to release the parent's copy
+		// and disarm its GC finalizer, avoiding a double-close of recycled FDs.
+		fuseFile.Close()
 		if err != nil {
 			statusR.Close()
 			mc.ErrWriter.WriteMsg(fmt.Sprintf("failed to start gcsfuse with error: %v\n", err))
@@ -170,9 +174,6 @@ func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
 		}()
 		startVolumeMonitoring(ctx, mc, cmd.Process.Pid)
 
-		// Since the gcsfuse has taken over the file descriptor,
-		// closing the file descriptor to avoid other process forking it.
-		syscall.Close(mc.FileDescriptor)
 		waitForGcsfuseExit(cmd, mc, outcomeDone)
 	}()
 
