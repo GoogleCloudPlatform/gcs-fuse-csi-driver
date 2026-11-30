@@ -286,28 +286,20 @@ func GetSocketBasePath(podUID, volumeName, fuseSocketDir string) string {
 }
 
 func CheckAndDeleteStaleFile(dirPath, fileName string) error {
+	if dirPath == "" {
+		return fmt.Errorf("empty directory path for stale file %q", fileName)
+	}
+	if err := validatePathComponent(fileName); err != nil {
+		return fmt.Errorf("invalid stale file name %q: %w", fileName, err)
+	}
+
+	// Traverse untrusted components under gke-gcsfuse-tmp with O_NOFOLLOW and
+	// unlink via unix.Unlinkat on the pinned directory descriptor so a swapped
+	// ".volumes" or "<vol>" symlink cannot redirect privileged file deletion.
 	filePath := filepath.Join(dirPath, fileName)
-
-	// Use os.Stat to check for file existence.
-	if _, err := os.Stat(filePath); err != nil {
-		if os.IsNotExist(err) {
-			// File does not exist.
-			klog.V(4).Infof("File '%s' not found in '%s'. No action needed.", fileName, dirPath)
-
-			return nil
-		}
-		// Other error occurred (e.g., permissions issue, directory not found)
-		return fmt.Errorf("error checking for stale file '%s' in '%s': %w", fileName, dirPath, err)
+	if err := SafeUnlinkFileNoFollow(filePath); err != nil {
+		return fmt.Errorf("failed to delete stale file %q: %w", filePath, err)
 	}
-
-	// Stale file exists.
-	klog.V(4).Infof("File '%s' found in '%s'. Attempting to delete...", fileName, dirPath)
-
-	// Delete the file.
-	if deleteErr := os.Remove(filePath); deleteErr != nil {
-		return fmt.Errorf("failed to delete file '%s': %w", filePath, deleteErr)
-	}
-	klog.Infof("Stale file '%s' successfully deleted", fileName)
 
 	return nil
 }

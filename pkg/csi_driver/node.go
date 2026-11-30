@@ -1583,7 +1583,7 @@ func (s *nodeServer) mountToNode(ctx context.Context, podUID, stagingPath, volum
 
 	// Clear stale files from a previous mount attempt.
 	if err := util.CheckAndDeleteStaleFile(emptyDirBasePath, util.ErrorFileName); err != nil {
-		return status.Errorf(codes.Internal, "failed to check and delete stale error file: %v", err)
+		return status.Errorf(symlinkOrInternalCode(err), "failed to check and delete stale error file: %v", err)
 	}
 	// Clear stale symlink from a previous mount attempt. os.Remove operates on symlinks, so it will not remove the target file if the symlink is stale.
 	if err := os.Remove(symlink); err != nil && !os.IsNotExist(err) {
