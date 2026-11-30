@@ -509,6 +509,9 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, true)
 	if err != nil {
+		if util.IsSymlinkError(err) {
+			return nil, status.Errorf(codes.PermissionDenied, "refusing to publish volume with symlink in emptyDir path %q: %v", targetPath, err)
+		}
 		klog.Warningf("Failed to prepare empty dir from target path %q: %v.", targetPath, err)
 	}
 	if s.driver.config.MetricsManager != nil && !args.disableMetricsCollection {

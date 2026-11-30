@@ -273,14 +273,22 @@ func (m *Mounter) CleanupSocket(target string) {
 		klog.Warningf("Failed to parse pod ID and volume name from target path %q: %v.", target, err)
 		return
 	}
-	socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
-	socketPath := filepath.Join(socketBasePath, socketName)
-	if err := syscall.Unlink(socketPath); err != nil {
-		if !os.IsNotExist(err) {
+
+	// Unlink the socket inside the pod's emptyDir by walking from the trusted
+	// emptyDir root with O_NOFOLLOW on every intermediate component rather than
+	// dereferencing socketBasePath, so a tenant-swapped ".volumes" or "<vol>"
+	// symlink cannot redirect the privileged unlink onto a host path.
+	emptyDirBasePath, err := util.PrepareEmptyDir(target, false)
+	if err != nil {
+		klog.Errorf("refusing to clean up socket for target %q: %v", target, err)
+	} else {
+		socketPath := filepath.Join(emptyDirBasePath, socketName)
+		if err := util.SafeUnlinkFileNoFollow(socketPath); err != nil {
 			klog.Errorf("failed to clean up socket %q: %v", socketPath, err)
 		}
 	}
 
+	socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
 	if err := os.Remove(socketBasePath); err != nil {
 		if !os.IsNotExist(err) {
 			klog.Errorf("failed to clean up socket base path %q: %v", socketBasePath, err)

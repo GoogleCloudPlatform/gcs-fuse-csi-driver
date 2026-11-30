@@ -1,0 +1,105 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package csimounter
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
+)
+
+func TestCleanupSocketSymlinkBypass(t *testing.T) {
+	t.Parallel()
+
+	t.Run("does not unlink host file when .volumes is swapped for symlink", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		fuseSocketDir := t.TempDir()
+		podUID := "d2013878-3d56-45f9-89ec-0826612c89b6"
+		volName := "vhvol"
+
+		victimVol := filepath.Join(base, "victim", volName)
+		if err := os.MkdirAll(victimVol, 0o750); err != nil {
+			t.Fatalf("mkdir victimVol: %v", err)
+		}
+		victimSocket := filepath.Join(victimVol, socketName)
+		if err := os.WriteFile(victimSocket, []byte("host-socket"), 0o600); err != nil {
+			t.Fatalf("write victim socket: %v", err)
+		}
+
+		emptyDirRoot := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			t.Fatalf("mkdir emptyDirRoot: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(base, "victim"), filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir)); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		targetPath := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~csi", volName, "mount")
+		emptyDirVolPath := filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir, volName)
+		socketBasePath := util.GetSocketBasePath(podUID, volName, fuseSocketDir)
+		if err := os.Symlink(emptyDirVolPath, socketBasePath); err != nil {
+			t.Fatalf("create driver socketBasePath symlink: %v", err)
+		}
+
+		m := &Mounter{fuseSocketDir: fuseSocketDir}
+		m.CleanupSocket(targetPath)
+
+		if _, err := os.Lstat(victimSocket); err != nil {
+			t.Fatalf("CleanupSocket unlinked host file through symlinked .volumes: %v", err)
+		}
+		if _, err := os.Lstat(socketBasePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected driver socketBasePath symlink to be removed, stat err=%v", err)
+		}
+	})
+
+	t.Run("cleans up legitimate socket and socketBasePath symlink", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		fuseSocketDir := t.TempDir()
+		podUID := "d2013878-3d56-45f9-89ec-0826612c89b6"
+		volName := "vhvol"
+
+		targetPath := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~csi", volName, "mount")
+		emptyDirVolPath, err := util.PrepareEmptyDir(targetPath, true)
+		if err != nil {
+			t.Fatalf("PrepareEmptyDir: %v", err)
+		}
+		sockFile := filepath.Join(emptyDirVolPath, socketName)
+		if err := os.WriteFile(sockFile, []byte("sock"), 0o600); err != nil {
+			t.Fatalf("write sockFile: %v", err)
+		}
+		socketBasePath := util.GetSocketBasePath(podUID, volName, fuseSocketDir)
+		if err := os.Symlink(emptyDirVolPath, socketBasePath); err != nil {
+			t.Fatalf("create socketBasePath symlink: %v", err)
+		}
+
+		m := &Mounter{fuseSocketDir: fuseSocketDir}
+		m.CleanupSocket(targetPath)
+
+		if _, err := os.Lstat(sockFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected legitimate socket file to be removed, stat err=%v", err)
+		}
+		if _, err := os.Lstat(socketBasePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected socketBasePath symlink to be removed, stat err=%v", err)
+		}
+	})
+}

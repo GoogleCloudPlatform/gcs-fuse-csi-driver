@@ -18,6 +18,7 @@ limitations under the License.
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1845,5 +1846,105 @@ func TestIsAnonymousAccess(t *testing.T) {
 				t.Errorf("isAnonymousAccess(%v) = %v, want %v", tc.opts, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExtractErrorMsgFromGcsFuseErrorFileSymlinkBypass(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects symlinked .volumes middle component", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		hostSecretVol := filepath.Join(base, "host-etc", "vhvol")
+		if err := os.MkdirAll(hostSecretVol, 0o750); err != nil {
+			t.Fatalf("mkdir hostSecretVol: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(hostSecretVol, util.ErrorFileName), []byte("SECRET_HOST_BYTES_12345"), 0o600); err != nil {
+			t.Fatalf("write secret error file: %v", err)
+		}
+
+		emptyDirRoot := filepath.Join(base, "var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			t.Fatalf("mkdir emptyDirRoot: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(base, "host-etc"), filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir)); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		errorFilePath := filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir, "vhvol", util.ErrorFileName)
+		got, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
+		if err == nil {
+			t.Fatalf("expected error reading through symlinked .volumes, got bytes=%q", string(got))
+		}
+		if !util.IsSymlinkError(err) {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("expected zero leaked bytes, got: %q", string(got))
+		}
+	})
+
+	t.Run("reads legitimate error file", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		volDir := filepath.Join(base, "var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName, util.EmptyDirVolumesSubdir, "vhvol")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir volDir: %v", err)
+		}
+		errorFilePath := filepath.Join(volDir, util.ErrorFileName)
+		if err := os.WriteFile(errorFilePath, []byte("bucket doesn't exist"), 0o600); err != nil {
+			t.Fatalf("write error file: %v", err)
+		}
+
+		got, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(got) != "bucket doesn't exist" {
+			t.Errorf("got %q, want %q", string(got), "bucket doesn't exist")
+		}
+	})
+
+	t.Run("returns nil when error file does not exist", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		volDir := filepath.Join(base, "var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName, util.EmptyDirVolumesSubdir, "vhvol")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir volDir: %v", err)
+		}
+
+		got, err := extractErrorMsgFromGcsFuseErrorFile(filepath.Join(volDir, util.ErrorFileName))
+		if err != nil {
+			t.Fatalf("expected nil error for missing file, got: %v", err)
+		}
+		if got != nil {
+			t.Errorf("expected nil bytes, got: %q", string(got))
+		}
+	})
+}
+
+func TestWriteDriverFlagsFileSymlinkBypass(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	hostVictim := filepath.Join(base, "host-etc")
+	if err := os.MkdirAll(hostVictim, 0o750); err != nil {
+		t.Fatalf("mkdir hostVictim: %v", err)
+	}
+	emptyDirRoot := filepath.Join(base, "var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
+	if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+		t.Fatalf("mkdir emptyDirRoot: %v", err)
+	}
+	volumesLink := filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir)
+	if err := os.Symlink(hostVictim, volumesLink); err != nil {
+		t.Fatalf("symlink .volumes: %v", err)
+	}
+
+	err := writeDriverFlagsFile(map[string]string{"machine-type": "n2-standard-4"}, volumesLink)
+	if err == nil || !util.IsSymlinkError(err) {
+		t.Fatalf("expected symlink error from writeDriverFlagsFile, got: %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(hostVictim, FlagFileForDefaultingPath)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("flag file was written into host victim directory through symlink (statErr=%v)", statErr)
 	}
 }

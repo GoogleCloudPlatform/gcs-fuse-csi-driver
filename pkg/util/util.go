@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/semver"
+	"golang.org/x/sys/unix"
 	compute "google.golang.org/api/compute/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -229,16 +230,38 @@ func ParsePodIDVolumeFromTargetpath(targetPath string) (string, string, error) {
 }
 
 func PrepareEmptyDir(targetPath string, createEmptyDir bool) (string, error) {
-	_, _, err := ParsePodIDVolumeFromTargetpath(targetPath)
+	_, volumeName, err := ParsePodIDVolumeFromTargetpath(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse volume name from target path %q: %w", targetPath, err)
 	}
+	if err := validatePathComponent(volumeName); err != nil {
+		return "", fmt.Errorf("invalid volume name in target path %q: %w", targetPath, err)
+	}
 
-	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/.volumes/$1", SidecarContainerTmpVolumeName))
+	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/%v/$1", SidecarContainerTmpVolumeName, EmptyDirVolumesSubdir))
+	emptyDirRoot := filepath.Dir(filepath.Dir(emptyDirBasePath))
 
 	if createEmptyDir {
-		if err := os.MkdirAll(emptyDirBasePath, 0o750); err != nil {
+		// Ensure the trusted kubelet emptyDir root exists (no-op in production where
+		// kubelet pre-creates gke-gcsfuse-tmp; supports synthetic temp trees in tests).
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			return "", fmt.Errorf("mkdir failed for emptyDir root %q: %w", emptyDirRoot, err)
+		}
+		// Walk/create ".volumes/<volumeName>" component-by-component with O_NOFOLLOW
+		// so a tenant-swapped ".volumes" symlink cannot redirect directory creation.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, true, 0o750)
+		if err != nil {
 			return "", fmt.Errorf("mkdir failed for path %q: %w", emptyDirBasePath, err)
+		}
+		_ = unix.Close(dirFd)
+	} else {
+		// Even when not creating directories, reject any symlink planted at ".volumes"
+		// or "<volumeName>" if the emptyDir root already exists on disk.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, false, 0)
+		if err == nil {
+			_ = unix.Close(dirFd)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("failed to verify emptyDir path %q: %w", emptyDirBasePath, err)
 		}
 	}
 
