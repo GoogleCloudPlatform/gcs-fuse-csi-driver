@@ -213,6 +213,13 @@ func (m *Mounter) createSocket(target string, logPrefix string) (net.Listener, e
 	if err != nil {
 		return nil, fmt.Errorf("failed to create a listener using the socket: %w", err)
 	}
+	// Disable Go's automatic unlink-on-close so closing the listener never
+	// unlinks through a potentially swapped ".volumes" symlink. Socket cleanup
+	// is handled by the sidecar after FD handoff and by CleanupSocket via
+	// SafeUnlinkFileNoFollow during NodeUnpublishVolume.
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 
 	// We also need to change the socket ownership in 3 steps.
 	// 1. Change ownership of base of emptyDirBasePath.
