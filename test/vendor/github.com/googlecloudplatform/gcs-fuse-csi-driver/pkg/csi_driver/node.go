@@ -197,7 +197,7 @@ func (s *nodeServer) NodePublishVolumeForSharedMount(_ context.Context, req *csi
 	defer s.volumeLocks.Release(targetPath)
 
 	// Verify mounter pod exists.
-	mounterPod, err := s.k8sClients.GetPod(mounterPodNamespace, mounterPodName)
+	mounterPod, err := s.k8sClients.GetPodWithFallback(mounterPodNamespace, mounterPodName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, status.Errorf(codes.FailedPrecondition, "failed to get mounter pod: %v", err)
@@ -386,15 +386,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return s.NodePublishVolumeForSharedMount(ctx, req)
 	}
 
-	// Rate limit NodePublishVolume calls to avoid kube API throttling for sidecar mode.
-	if err := s.limiter.Wait(ctx); err != nil {
-		return nil, status.Errorf(codes.Aborted, "NodePublishVolume request is aborted due to rate limit: %v", err)
-	}
-
 	// Get the Pod object.
-	pod, err := s.k8sClients.GetPod(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
+	pod, err := s.k8sClients.GetPodWithFallback(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
+		if apierrors.IsNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
+		}
+		return nil, status.Errorf(codes.Internal, "failed to get pod: %v", err)
 	}
 	sidecarInjected, isInitContainer := webhook.ValidatePodHasSidecarContainerInjected(pod)
 	gcsFuseSidecarImage := gcsFuseSidecarContainerImage(pod)
@@ -441,6 +439,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, targetPath)
 	}
 	defer s.volumeLocks.Release(targetPath)
+
+	// Rate limit NodePublishVolume calls to avoid kube API throttling for sidecar mode.
+	// Applied after GetPod, argument validation, and target-path lock acquisition so
+	// early failures and duplicate in-flight requests do not drain rate-limiter tokens.
+	if err := s.limiter.Wait(ctx); err != nil {
+		return nil, status.Errorf(codes.Aborted, "NodePublishVolume request is aborted due to rate limit: %v", err)
+	}
 
 	// Use target path as an volume identifier because it corresponds to Pods and volumes.
 	// Pods may belong to different namespaces and would need their own bucket access check.
@@ -1382,7 +1387,7 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 	klog.Infof("Executing NodeStageVolume. Mounter pod: %s/%s, node: %q, volume: %q, staging path: %q", podNamespace, podName, s.driver.config.NodeID, req.GetVolumeId(), stagingPath)
 
 	// Verify mounter pod exists.
-	pod, err := s.k8sClients.GetPod(podNamespace, podName)
+	pod, err := s.k8sClients.GetPodWithFallback(podNamespace, podName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, status.Errorf(codes.FailedPrecondition, "mounter pod %s/%s expected to exist but was not found", podNamespace, podName)

@@ -546,7 +546,7 @@ func trimPodObject(obj any) (any, error) {
 		return obj, nil
 	}
 
-	var newContainers []corev1.Container
+	newContainers := make([]corev1.Container, 0, len(podObj.Spec.Containers))
 	for _, cont := range podObj.Spec.Containers {
 		if cont.Name == util.MounterPodNamePrefix {
 			newContainers = append(newContainers, cont)
@@ -560,7 +560,7 @@ func trimPodObject(obj any) (any, error) {
 		newContainers = append(newContainers, container)
 	}
 
-	var newInitContainers []corev1.Container
+	newInitContainers := make([]corev1.Container, 0, len(podObj.Spec.InitContainers))
 	for _, cont := range podObj.Spec.InitContainers {
 		if cont.Name == webhook.GcsFuseSidecarName {
 			newInitContainers = append(newInitContainers, cont)

@@ -330,6 +330,10 @@ func (c *FakeClientset) GetPod(namespace, name string) (*corev1.Pod, error) {
 	return c.fakePod, nil
 }
 
+func (c *FakeClientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, error) {
+	return c.GetPod(namespace, name)
+}
+
 func (c *FakeClientset) GetMounterPod(namespace, name string) (*corev1.Pod, error) {
 	return c.GetPod(namespace, name)
 }

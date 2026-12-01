@@ -389,7 +389,10 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// Get the Pod object.
 	pod, err := s.k8sClients.GetPodWithFallback(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
+		if apierrors.IsNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
+		}
+		return nil, status.Errorf(codes.Internal, "failed to get pod: %v", err)
 	}
 	sidecarInjected, isInitContainer := webhook.ValidatePodHasSidecarContainerInjected(pod)
 	gcsFuseSidecarImage := gcsFuseSidecarContainerImage(pod)

@@ -6636,10 +6636,19 @@ func TestNodePublishVolumeRateLimiterNotConsumedOnEarlyFailures(t *testing.T) {
 		}
 	}
 
+	// Transient non-NotFound GetPodWithFallback errors must return codes.Internal and consume 0 tokens.
+	fakeClient.GetPodErr = errors.New("simulated api server timeout")
+	ctxTransient, cancelTransient := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err := ns.NodePublishVolume(ctxTransient, newReq(targetPaths[0]))
+	cancelTransient()
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("transient GetPodWithFallback error: got err %v (code %v), want Internal", err, status.Code(err))
+	}
+
 	// Early validation and duplicate target-path lock errors must also consume 0 tokens.
 	fakeClient.GetPodErr = nil
 	ctxInvalid, cancelInvalid := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	_, err := ns.NodePublishVolume(ctxInvalid, &csi.NodePublishVolumeRequest{
+	_, err = ns.NodePublishVolume(ctxInvalid, &csi.NodePublishVolumeRequest{
 		VolumeId:   testVolumeID,
 		TargetPath: targetPaths[0],
 	})
