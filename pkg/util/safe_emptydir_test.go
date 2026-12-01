@@ -46,6 +46,12 @@ func TestSplitDirAtEmptyDirAnchor(t *testing.T) {
 			wantRel:    []string{".volumes", "vol-1"},
 		},
 		{
+			name:       "static PV named gke-gcsfuse-tmp anchors at first gke-gcsfuse-tmp",
+			dirPath:    "/var/lib/kubelet/pods/uid-1/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes/gke-gcsfuse-tmp",
+			wantAnchor: "/var/lib/kubelet/pods/uid-1/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp",
+			wantRel:    []string{".volumes", "gke-gcsfuse-tmp"},
+		},
+		{
 			name:       "production emptyDir .volumes path",
 			dirPath:    "/var/lib/kubelet/pods/uid-1/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes",
 			wantAnchor: "/var/lib/kubelet/pods/uid-1/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp",
@@ -62,6 +68,12 @@ func TestSplitDirAtEmptyDirAnchor(t *testing.T) {
 			dirPath:    "/tmp/test-root/.volumes/vol-1",
 			wantAnchor: "/tmp/test-root",
 			wantRel:    []string{".volumes", "vol-1"},
+		},
+		{
+			name:       "synthetic .volumes path with volume also named .volumes",
+			dirPath:    "/tmp/test-root/.volumes/.volumes",
+			wantAnchor: "/tmp/test-root",
+			wantRel:    []string{".volumes", ".volumes"},
 		},
 		{
 			name:       "plain unit test temp path",
@@ -311,6 +323,32 @@ func TestSafeReadFileNoFollow(t *testing.T) {
 		}
 		if IsSymlinkError(err) {
 			t.Fatalf("missing file must not be classified as symlink error: %v", err)
+		}
+	})
+
+	t.Run("rejects symlinked .volumes when volume name is also gke-gcsfuse-tmp", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		hostDir := filepath.Join(base, "host-secret")
+		if err := os.MkdirAll(filepath.Join(hostDir, SidecarContainerTmpVolumeName), 0o750); err != nil {
+			t.Fatalf("mkdir hostDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDir, SidecarContainerTmpVolumeName, ErrorFileName), []byte("secret"), 0o600); err != nil {
+			t.Fatalf("write secret: %v", err)
+		}
+
+		emptyDirRoot := filepath.Join(base, "var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir", SidecarContainerTmpVolumeName)
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			t.Fatalf("mkdir emptyDirRoot: %v", err)
+		}
+		if err := os.Symlink(hostDir, filepath.Join(emptyDirRoot, EmptyDirVolumesSubdir)); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		// Volume name matches SidecarContainerTmpVolumeName ("gke-gcsfuse-tmp").
+		targetFile := filepath.Join(emptyDirRoot, EmptyDirVolumesSubdir, SidecarContainerTmpVolumeName, ErrorFileName)
+		if _, err := SafeReadFileNoFollow(targetFile, MaxEmptyDirReadBytes); err == nil || !IsSymlinkError(err) {
+			t.Fatalf("expected symlink error for volume named %q, got: %v", SidecarContainerTmpVolumeName, err)
 		}
 	})
 }

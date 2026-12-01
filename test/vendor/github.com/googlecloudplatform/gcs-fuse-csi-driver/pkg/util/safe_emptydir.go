@@ -89,7 +89,10 @@ func SplitDirAtEmptyDirAnchor(dirPath string) (string, []string, error) {
 	}
 
 	// Prefer anchoring at the kubelet-created emptyDir mountpoint (gke-gcsfuse-tmp).
-	for i := len(parts) - 1; i >= 0; i-- {
+	// Scan forward so a static PV named "gke-gcsfuse-tmp" (which produces
+	// ".../kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes/gke-gcsfuse-tmp") still
+	// anchors at the emptyDir root rather than the trailing volume name.
+	for i := 0; i < len(parts); i++ {
 		if parts[i] == SidecarContainerTmpVolumeName {
 			anchor := buildPath(parts[:i+1])
 			rel := parts[i+1:]
@@ -103,7 +106,7 @@ func SplitDirAtEmptyDirAnchor(dirPath string) (string, []string, error) {
 	}
 
 	// Fallback for synthetic paths containing ".volumes" without gke-gcsfuse-tmp.
-	for i := len(parts) - 1; i >= 0; i-- {
+	for i := 0; i < len(parts); i++ {
 		if parts[i] == EmptyDirVolumesSubdir {
 			anchor := buildPath(parts[:i])
 			rel := parts[i:]

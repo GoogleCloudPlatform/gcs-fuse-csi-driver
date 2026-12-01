@@ -541,7 +541,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// notify the sidecar container to exit.
 	if !isInitContainer {
 		if err := putExitFile(pod, targetPath); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 		}
 	}
 
@@ -594,7 +594,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// Only pass mountOptions flags for defaulting if mounter pod container is managed and satisfies min version requirement
 	if emptyDirBasePath != "" {
 		if err := s.populateDriverFlagsForDefaulting(node, gcsFuseSidecarImage, filepath.Dir(emptyDirBasePath)); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 		}
 	}
 
@@ -648,7 +648,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 
 	// Start to mount
 	if err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
+		return nil, status.Errorf(symlinkOrInternalCode(err), "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
 	}
 
 	// Enable default NIC GRO/LRO offloads on TPU v6e nodes after a successful mount.
@@ -1494,7 +1494,7 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 
 	// Only pass mountOptions flags for defaulting if mounter pod container is managed and satisfies min version requirement
 	if err := s.populateDriverFlagsForDefaulting(node, podImage, emptyDirBasePath); err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 	}
 
 	// Wait for the mounter pod grpc server to be ready.

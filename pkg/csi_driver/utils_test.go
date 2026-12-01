@@ -31,6 +31,7 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -1946,5 +1947,113 @@ func TestWriteDriverFlagsFileSymlinkBypass(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(filepath.Join(hostVictim, FlagFileForDefaultingPath)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("flag file was written into host victim directory through symlink (statErr=%v)", statErr)
+	}
+}
+
+func TestSymlinkOrInternalCode(t *testing.T) {
+	t.Parallel()
+
+	if got := symlinkOrInternalCode(fmt.Errorf("wrapped: %w", util.ErrSymlinkDetected)); got != codes.PermissionDenied {
+		t.Errorf("symlinkOrInternalCode(ErrSymlinkDetected) = %v, want %v", got, codes.PermissionDenied)
+	}
+	if got := symlinkOrInternalCode(fmt.Errorf("wrapped: %w", unix.ELOOP)); got != codes.PermissionDenied {
+		t.Errorf("symlinkOrInternalCode(ELOOP) = %v, want %v", got, codes.PermissionDenied)
+	}
+	if got := symlinkOrInternalCode(errors.New("generic io failure")); got != codes.Internal {
+		t.Errorf("symlinkOrInternalCode(generic) = %v, want %v", got, codes.Internal)
+	}
+}
+
+func TestCheckGcsFuseErrSymlinkReturnsPermissionDenied(t *testing.T) {
+	t.Parallel()
+
+	runningSidecarPod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: webhook.GcsFuseSidecarName,
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("symlinked .volumes rejected by PrepareEmptyDir returns PermissionDenied", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		hostDir := filepath.Join(base, "host-secret")
+		if err := os.MkdirAll(filepath.Join(hostDir, "vol1"), 0o750); err != nil {
+			t.Fatalf("mkdir hostDir: %v", err)
+		}
+		podDir := filepath.Join(base, "var/lib/kubelet/pods/uid-1/volumes")
+		emptyDirRoot := filepath.Join(podDir, "kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			t.Fatalf("mkdir emptyDirRoot: %v", err)
+		}
+		if err := os.Symlink(hostDir, filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir)); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		targetPath := filepath.Join(podDir, "kubernetes.io~csi/vol1/mount")
+		code, err := checkGcsFuseErr(false, runningSidecarPod, targetPath)
+		if err == nil {
+			t.Fatal("expected error for symlinked .volumes, got nil")
+		}
+		if code != codes.PermissionDenied {
+			t.Errorf("checkGcsFuseErr code = %v, want %v (err=%v)", code, codes.PermissionDenied, err)
+		}
+	})
+
+	t.Run("symlinked error file rejected by extractErrorMsgFromGcsFuseErrorFile returns PermissionDenied", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		secretFile := filepath.Join(base, "secret")
+		if err := os.WriteFile(secretFile, []byte("top-secret"), 0o600); err != nil {
+			t.Fatalf("write secretFile: %v", err)
+		}
+		podDir := filepath.Join(base, "var/lib/kubelet/pods/uid-2/volumes")
+		volDir := filepath.Join(podDir, "kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName, util.EmptyDirVolumesSubdir, "vol1")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir volDir: %v", err)
+		}
+		if err := os.Symlink(secretFile, filepath.Join(volDir, util.ErrorFileName)); err != nil {
+			t.Fatalf("symlink error file: %v", err)
+		}
+
+		targetPath := filepath.Join(podDir, "kubernetes.io~csi/vol1/mount")
+		code, err := checkGcsFuseErr(false, runningSidecarPod, targetPath)
+		if err == nil {
+			t.Fatal("expected error for symlinked error file, got nil")
+		}
+		if code != codes.PermissionDenied {
+			t.Errorf("checkGcsFuseErr code = %v, want %v (err=%v)", code, codes.PermissionDenied, err)
+		}
+	})
+}
+
+func TestCheckMounterPodErrorFileSymlinkReturnsPermissionDenied(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	secretFile := filepath.Join(base, "secret")
+	if err := os.WriteFile(secretFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write secretFile: %v", err)
+	}
+	emptyDir := filepath.Join(base, "var/lib/kubelet/pods/uid-3/volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
+	if err := os.MkdirAll(emptyDir, 0o750); err != nil {
+		t.Fatalf("mkdir emptyDir: %v", err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(emptyDir, util.ErrorFileName)); err != nil {
+		t.Fatalf("symlink error file: %v", err)
+	}
+
+	code, err := checkMounterPodErrorFile(emptyDir)
+	if err == nil {
+		t.Fatal("expected error for symlinked mounter error file, got nil")
+	}
+	if code != codes.PermissionDenied {
+		t.Errorf("checkMounterPodErrorFile code = %v, want %v (err=%v)", code, codes.PermissionDenied, err)
 	}
 }

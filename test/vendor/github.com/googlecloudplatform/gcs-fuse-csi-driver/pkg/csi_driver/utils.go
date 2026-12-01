@@ -504,6 +504,13 @@ func putExitFile(pod *corev1.Pod, targetPath string) error {
 	return nil
 }
 
+func symlinkOrInternalCode(err error) codes.Code {
+	if util.IsSymlinkError(err) {
+		return codes.PermissionDenied
+	}
+	return codes.Internal
+}
+
 func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (codes.Code, error) {
 	cs, err := getSidecarContainerStatus(isInitContainer, pod)
 	if err != nil {
@@ -517,7 +524,7 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, false)
 	if err != nil {
-		return codes.Internal, fmt.Errorf("failed to get emptyDir path: %w", err)
+		return symlinkOrInternalCode(err), fmt.Errorf("failed to get emptyDir path: %w", err)
 	}
 
 	errorFilePath := filepath.Join(emptyDirBasePath, util.ErrorFileName)
@@ -525,7 +532,7 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	errMsg, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
 	if err != nil {
-		return codes.Internal, err
+		return symlinkOrInternalCode(err), err
 	}
 
 	return extractErrorFromGcsFuseErrorFile(errMsg)
