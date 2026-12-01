@@ -244,7 +244,7 @@ func (c *Clientset) ConfigureSCLister(ctx context.Context) {
 	c.scLister = scLister
 }
 
-func New(kubeconfigPath string, informerResyncDurationSec int, runController bool) (Interface, error) {
+func New(kubeconfigPath string, informerResyncDurationSec int, runController bool, kubeAPIBurst int, kubeAPIQPS float64) (Interface, error) {
 	var err error
 	var rc *rest.Config
 	if kubeconfigPath != "" {
@@ -258,6 +258,18 @@ func New(kubeconfigPath string, informerResyncDurationSec int, runController boo
 		return nil, fmt.Errorf("failed to read kubeconfig: %w", err)
 	}
 	rc.ContentType = runtime.ContentTypeProtobuf
+
+	if kubeAPIQPS > 0 {
+		rc.QPS = float32(kubeAPIQPS)
+	} else {
+		rc.QPS = rest.DefaultQPS
+	}
+	if kubeAPIBurst > 0 {
+		rc.Burst = kubeAPIBurst
+	} else {
+		rc.Burst = rest.DefaultBurst
+	}
+	klog.Infof("KubeClient QPS: %f, Burst: %d", rc.QPS, rc.Burst)
 
 	clientset, err := kubernetes.NewForConfig(rc)
 	if err != nil {

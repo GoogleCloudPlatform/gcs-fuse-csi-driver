@@ -65,6 +65,8 @@ spec:
             - --enable-auto-gomemlimit=true
             - --auto-gomemlimit-ratio=0.95
             - --universe-domain=$(UNIVERSE_DOMAIN)
+            - --kube-api-qps=10
+            - --kube-api-burst=20
           ports:
           - containerPort: 9920
             name: metrics
