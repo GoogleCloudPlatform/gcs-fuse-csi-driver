@@ -80,13 +80,19 @@ type gcsService struct {
 	controlClient *control.StorageControlClient
 }
 
-type gcsServiceManager struct{}
+type gcsServiceManager struct {
+	controlClientOpts []option.ClientOption
+}
 
 func NewGCSServiceManager() (ServiceManager, error) {
 	return &gcsServiceManager{}, nil
 }
 
 func (manager *gcsServiceManager) SetupService(ctx context.Context, ts oauth2.TokenSource, customEndpoint string) (Service, error) {
+	if ts == nil {
+		return nil, errors.New("token source cannot be nil")
+	}
+	ts = oauth2.ReuseTokenSource(nil, ts)
 	if err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 30*time.Second, true, func(context.Context) (bool, error) {
 		if _, err := ts.Token(); err != nil {
 			klog.Errorf("error fetching initial token: %v", err)
@@ -105,7 +111,8 @@ func (manager *gcsServiceManager) SetupService(ctx context.Context, ts oauth2.To
 		return nil, err
 	}
 
-	controlClient, err := control.NewStorageControlClient(ctx, withCustomEndpoint([]option.ClientOption{option.WithTokenSource(ts)}, customEndpoint)...)
+	controlOpts := append(withCustomEndpoint([]option.ClientOption{option.WithTokenSource(ts)}, customEndpoint), manager.controlClientOpts...)
+	controlClient, err := control.NewStorageControlClient(ctx, controlOpts...)
 	if err != nil {
 		storageClient.Close()
 		return nil, err
