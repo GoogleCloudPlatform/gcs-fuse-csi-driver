@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/version"
 )
 
-// TODO(amacaskill): Add test to presubmit by adding to make unit-test target.
 func TestGCSFuseBranch(t *testing.T) {
 	t.Parallel()
 	t.Run("Testing GCSFuseBranch", func(t *testing.T) {
