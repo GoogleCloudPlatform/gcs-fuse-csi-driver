@@ -119,7 +119,7 @@ type nodeServer struct {
 	nwMgr                 NetworkManager
 	volumeLocks           *util.VolumeLocks
 	k8sClients            clientset.Interface
-	limiter               rate.Limiter
+	limiter               *rate.Limiter
 	volumeStateStore      *util.VolumeStateStore
 	// Serializes default NIC GRO/LRO offload enablement, preventing concurrent duplicate runs
 	// and latching once EnableHWgroOnDefaultNIC succeeds while allowing retry on transient errors.
@@ -137,7 +137,7 @@ func newNodeServer(driver *GCSDriver, mounter mount.Interface) csi.NodeServer {
 		nwMgr:                 driver.config.NetworkManager,
 		volumeLocks:           util.NewVolumeLocks(),
 		k8sClients:            driver.config.K8sClients,
-		limiter:               *rate.NewLimiter(rate.Every(time.Second), 10),
+		limiter:               rate.NewLimiter(2, 20),
 		volumeStateStore:      util.NewVolumeStateStore(),
 	}
 }
