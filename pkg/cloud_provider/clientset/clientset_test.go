@@ -62,6 +62,10 @@ func TestConfigurePodLister(t *testing.T) {
 			SecurityContext: &corev1.PodSecurityContext{
 				FSGroup: ptr.To(wantFSGroup),
 			},
+			Containers: []corev1.Container{
+				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-regular-container-image"},
+				{Name: "app", Image: "app-image-should-be-trimmed"},
+			},
 			InitContainers: []corev1.Container{
 				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-image"},
 				{Name: "istio-init", Image: "istio-proxyv2-image"},
@@ -88,6 +92,19 @@ func TestConfigurePodLister(t *testing.T) {
 
 	if gotPod.Spec.SecurityContext == nil || gotPod.Spec.SecurityContext.FSGroup == nil || *gotPod.Spec.SecurityContext.FSGroup != wantFSGroup {
 		t.Errorf("got SecurityContext %+v, want FSGroup %d", gotPod.Spec.SecurityContext, wantFSGroup)
+	}
+
+	foundRegularSidecar := false
+	for _, cont := range gotPod.Spec.Containers {
+		if cont.Name == webhook.GcsFuseSidecarName {
+			foundRegularSidecar = true
+			if cont.Image != "sidecar-regular-container-image" {
+				t.Errorf("got regular sidecar image %q, want %q", cont.Image, "sidecar-regular-container-image")
+			}
+		}
+	}
+	if !foundRegularSidecar {
+		t.Errorf("expected non-native sidecar in Spec.Containers to be preserved")
 	}
 
 	if diff := cmp.Diff(wantAnnotations, gotPod.Annotations); diff != "" {
@@ -266,7 +283,7 @@ func newWatchLaggedNodeClientset(t *testing.T, nodeName string) (*Clientset, *fa
 	return c, fakeClient
 }
 
-func TestGetPodFallbackSingleflightAndCacheWarming(t *testing.T) {
+func TestGetPodFallbackSingleflight(t *testing.T) {
 	t.Parallel()
 
 	c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
@@ -346,19 +363,11 @@ func TestGetPodFallbackSingleflightAndCacheWarming(t *testing.T) {
 		if gotPods[i] == nil {
 			t.Fatalf("caller %d: c.GetPodWithFallback returned nil pod", i)
 		}
-		if gotPods[i].ManagedFields != nil {
-			t.Errorf("caller %d: expected ManagedFields to be trimmed, got %+v", i, gotPods[i].ManagedFields)
+		if gotPods[i].Name != "lagged-pod" {
+			t.Errorf("caller %d: got pod name %q, want %q", i, gotPods[i].Name, "lagged-pod")
 		}
 		if gotPods[i].Spec.ServiceAccountName != "custom-sa" {
 			t.Errorf("caller %d: got ServiceAccountName %q, want %q", i, gotPods[i].Spec.ServiceAccountName, "custom-sa")
-		}
-		if len(gotPods[i].Spec.Containers) != 1 || gotPods[i].Spec.Containers[0].Image != "" {
-			t.Errorf("caller %d: expected non-mounter container image to be trimmed, got %+v", i, gotPods[i].Spec.Containers)
-		}
-		if len(gotPods[i].Spec.InitContainers) != 2 ||
-			gotPods[i].Spec.InitContainers[0].Image != "sidecar-image" ||
-			gotPods[i].Spec.InitContainers[1].Image != "" {
-			t.Errorf("caller %d: unexpected trimmed InitContainers: %+v", i, gotPods[i].Spec.InitContainers)
 		}
 	}
 
@@ -375,19 +384,9 @@ func TestGetPodFallbackSingleflightAndCacheWarming(t *testing.T) {
 		t.Errorf("mutating caller 0 pod leaked into caller 1 pod")
 	}
 
-	// Subsequent GetPodWithFallback and cache-only GetPod calls must hit the warmed informer cache with 0 additional API calls.
-	cachedPod, err := c.GetPodWithFallback("test-ns", "lagged-pod")
-	if err != nil {
-		t.Fatalf("subsequent c.GetPodWithFallback unexpected error: %v", err)
-	}
-	if _, exists := cachedPod.Annotations["mutated"]; exists {
-		t.Errorf("mutating caller 0 pod leaked into cached pod")
-	}
-	if _, err := c.GetPod("test-ns", "lagged-pod"); err != nil {
-		t.Fatalf("cache-only c.GetPod after warm unexpected error: %v", err)
-	}
-	if got := getCalls.Load(); got != 1 {
-		t.Errorf("got %d API server pod GET calls after cache warm, want 1", got)
+	// Cache-only GetPod must remain NotFound because fallback intentionally leaves informer store unmutated.
+	if _, err := c.GetPod("test-ns", "lagged-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
 	}
 }
 
@@ -437,12 +436,9 @@ func TestGetPodFallbackWatchCacheMissToQuorumRead(t *testing.T) {
 		t.Errorf("observed ResourceVersions mismatch (-want +got):\n%s", diff)
 	}
 
-	// Subsequent call hits the warmed informer cache.
-	if _, err := c.GetPodWithFallback("test-ns", "lagged-pod"); err != nil {
-		t.Fatalf("second c.GetPodWithFallback unexpected error: %v", err)
-	}
-	if len(observedRVs) != 2 {
-		t.Errorf("got %d API server pod GET calls after cache warm, want 2", len(observedRVs))
+	// Cache-only GetPod remains NotFound because fallback does not mutate informer store.
+	if _, err := c.GetPod("test-ns", "lagged-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
 	}
 }
 
@@ -542,8 +538,8 @@ func TestGetPodFallbackCacheGuards(t *testing.T) {
 		if gotPod.DeletionTimestamp == nil {
 			t.Errorf("expected DeletionTimestamp to be preserved")
 		}
-		if _, exists, err := c.podInformer.GetStore().GetByKey("test-ns/terminating-pod"); err != nil || exists {
-			t.Errorf("expected terminating pod not to be cached in informer store, got exists=%v err=%v", exists, err)
+		if _, err := c.GetPod("test-ns", "terminating-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
 		}
 	})
 
@@ -567,8 +563,8 @@ func TestGetPodFallbackCacheGuards(t *testing.T) {
 		if _, err := c.GetPodWithFallback("test-ns", "other-node-pod"); err != nil {
 			t.Fatalf("c.GetPodWithFallback unexpected error: %v", err)
 		}
-		if _, exists, err := c.podInformer.GetStore().GetByKey("test-ns/other-node-pod"); err != nil || exists {
-			t.Errorf("expected cross-node pod not to be cached in informer store, got exists=%v err=%v", exists, err)
+		if _, err := c.GetPod("test-ns", "other-node-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
 		}
 	})
 

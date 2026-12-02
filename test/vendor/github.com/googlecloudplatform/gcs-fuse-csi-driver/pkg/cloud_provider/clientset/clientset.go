@@ -82,8 +82,6 @@ type PodInfo struct {
 type Clientset struct {
 	k8sClients                kubernetes.Interface
 	podLister                 listersv1.PodLister
-	podInformer               cache.SharedIndexInformer
-	nodeName                  string
 	podGetGroup               singleflight.Group
 	mounterPodLister          listersv1.PodLister
 	mounterPodInformer        cache.SharedIndexInformer
@@ -548,7 +546,7 @@ func trimPodObject(obj any) (any, error) {
 
 	newContainers := make([]corev1.Container, 0, len(podObj.Spec.Containers))
 	for _, cont := range podObj.Spec.Containers {
-		if cont.Name == util.MounterPodNamePrefix {
+		if cont.Name == util.MounterPodNamePrefix || cont.Name == webhook.GcsFuseSidecarName {
 			newContainers = append(newContainers, cont)
 			continue
 		}
@@ -612,15 +610,12 @@ func (c *Clientset) ConfigurePodLister(ctx context.Context, nodeName string, eve
 		informers.WithTransform(trimPodObject),
 	)
 
-	podInformer := informerFactory.Core().V1().Pods().Informer()
 	podLister := informerFactory.Core().V1().Pods().Lister()
 
 	informerFactory.Start(ctx.Done())
 	informerFactory.WaitForCacheSync(ctx.Done())
 
-	c.podInformer = podInformer
 	c.podLister = podLister
-	c.nodeName = nodeName
 }
 
 // GetMounterPodsByName retrieves all mounter pods with the given name across all namespaces.
@@ -701,29 +696,7 @@ func (c *Clientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, err
 
 		klog.V(4).Infof("GetPodWithFallback cache miss for %s/%s; fetched via API server fallback", namespace, name)
 
-		// fetchedPod is freshly decoded by client-go and owned by this call; trim in-place before
-		// caching to avoid duplicating large Pod specs (e.g. Pods with large env var lists).
-		trimmedObj, trimErr := trimPodObject(fetchedPod)
-		if trimErr != nil {
-			return nil, fmt.Errorf("failed to trim pod %s/%s: %w", namespace, name, trimErr)
-		}
-		trimmedPod, ok := trimmedObj.(*corev1.Pod)
-		if !ok || trimmedPod == nil {
-			return nil, fmt.Errorf("unexpected trimmed pod type %T for %s/%s", trimmedObj, namespace, name)
-		}
-
-		// Warm the local node informer cache only for active pods assigned to this node
-		// so subsequent lookups hit memory without leaking terminating or cross-node pods
-		// that this node-scoped watch will never receive DELETED events for.
-		if c.podInformer != nil && trimmedPod.DeletionTimestamp == nil && (c.nodeName == "" || trimmedPod.Spec.NodeName == c.nodeName) {
-			if _, exists, storeErr := c.podInformer.GetStore().GetByKey(key); storeErr == nil && !exists {
-				if addErr := c.podInformer.GetStore().Add(trimmedPod); addErr != nil {
-					klog.V(4).Infof("Failed to upsert fallback pod %s/%s into informer cache: %v", namespace, name, addErr)
-				}
-			}
-		}
-
-		return trimmedPod, nil
+		return fetchedPod, nil
 	})
 	if err != nil {
 		return nil, err
