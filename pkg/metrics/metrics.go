@@ -487,7 +487,7 @@ func isAllowedSidecarMetric(name string) bool {
 			return true
 		}
 	}
-	klog.V(4).Infof("dropping unrecognized sidecar metric family %q", name)
+	klog.V(6).Infof("dropping unrecognized sidecar metric family %q", name)
 
 	return false
 }
