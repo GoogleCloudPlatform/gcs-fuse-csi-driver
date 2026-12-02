@@ -20,11 +20,6 @@ package util
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
-
-	"golang.org/x/sys/unix"
 )
 
 // File kernel_params_contract.go defines the strict schema and contract used for
@@ -99,25 +94,10 @@ type KernelParamsConfig struct {
 // It returns error in case of contract mismatch or parsing error.
 // GCSFuse writes this file atomically so it's safe to read this file at any point.
 func parseKernelParamsConfig(kernelParamsFilePath string) (*KernelParamsConfig, error) {
-	parentDir := filepath.Dir(kernelParamsFilePath)
-
-	// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
-	// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
-	// attacks during subsequent relative operations (using unix.Openat).
-	parentFd, err := unix.Open(parentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open parent directory %q: %w", parentDir, err)
-	}
-	defer unix.Close(parentFd)
-
-	fd, err := unix.Openat(parentFd, filepath.Base(kernelParamsFilePath), unix.O_RDONLY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open kernel params file %q: %w", kernelParamsFilePath, err)
-	}
-	f := os.NewFile(uintptr(fd), kernelParamsFilePath)
-	defer f.Close()
-
-	data, err := io.ReadAll(f)
+	// Traverse every untrusted directory component below the emptyDir anchor (including
+	// ".volumes" and "<vol>") and open the leaf file with O_NOFOLLOW to prevent both
+	// middle-component symlink bypasses and TOCTOU symlink-swapping attacks.
+	data, err := SafeReadFileNoFollow(kernelParamsFilePath, MaxEmptyDirReadBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read kernel params file %q: %w", kernelParamsFilePath, err)
 	}
