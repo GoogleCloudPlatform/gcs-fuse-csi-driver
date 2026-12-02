@@ -63,6 +63,7 @@ const (
 	FileCacheMediumConst                = "file-cache-medium"
 	EnableGCSFuseKernelParams           = "enable-gcsfuse-kernel-params"
 	GCSFuseKernelParamsFileName         = "kernel-params.json"
+	ConfigFileName                      = "config.yaml"
 	ErrorFileName                       = "error"
 	ReadyFileName                       = "ready"
 	MediumRAM                           = "ram"
@@ -380,19 +381,6 @@ func GetCloudProfilerServiceVersion(podName, podUID string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s_%s", podName, podUID)
-}
-
-// CheckNotSymlink verifies that the given path is not a symbolic link.
-// This is used to prevent TOCTOU symlink takeover attacks.
-func CheckNotSymlink(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("failed to stat path %q: %w", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: path %q is a symlink", path)
-	}
-	return nil
 }
 
 // IsDirMounted checks if the path is already a mount point.

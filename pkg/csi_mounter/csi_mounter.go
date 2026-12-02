@@ -135,49 +135,6 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		return err
 	}
 
-	// Clean up stale /error, /ready and /kernel-params.json file. We clean up these files when the CSI driver is
-	// about to set up the mountpoint within NodePublishVolume call, and it is done just before the sidecar container and gcsfuse
-	// attempt to start up. Since gcsfuse cant start up without file descriptor, we ensure cleanup is done before we make the file descriptor available.
-	// We put this cleanup step here because:
-	// 1. We can keep visibility into sidecar failures through subsequent NodePublishVolume calls.
-	// 2. SLOs report sidecar failures.
-	// 3. File gets cleaned up before sidecar starts to prevent false positives. These are cases where we report NodePublishVolume (NPV)
-	//    failures (due to stale error file) in scenarios where sidecar takes a while to start up after first NPV suceeded.
-	// 4. We don't end up applying stale kernel parameter configurations to new mount points.
-	// 5. A stale ready file would let the sidecar startup probe pass before the new gcsfuse process has mounted.
-	// Stale-file cleanup is best-effort for non-symlink errors (log and continue
-	// mounting to avoid unnecessary NodePublishVolume failures), so cleanupMount
-	// is invoked only on fail-closed symlink error returns to avoid leaking the
-	// already-mounted FUSE filesystem.
-	cleanupMount := func() {
-		listener.Close()
-		syscall.Close(fd)
-		if m.UnmountWithForce(target, time.Second*5) != nil {
-			klog.Warningf("%v failed to clean up the mount point", logPrefix)
-		}
-	}
-
-	emptyDirBasePath, err := util.PrepareEmptyDir(target, false /* m.createSocket creates emptydir */)
-	if err != nil {
-		if util.IsSymlinkError(err) {
-			cleanupMount()
-			return fmt.Errorf("refusing to mount with symlink in emptyDir path %q: %w", target, err)
-		}
-		klog.Errorf("failed to get emptyDir path: %v", err)
-	}
-
-	if emptyDirBasePath != "" {
-		for _, staleFile := range []string{util.ErrorFileName, util.ReadyFileName, util.GCSFuseKernelParamsFileName} {
-			if err := util.CheckAndDeleteStaleFile(emptyDirBasePath, staleFile); err != nil {
-				if util.IsSymlinkError(err) {
-					cleanupMount()
-					return fmt.Errorf("refusing to clean up stale %s file: %w", staleFile, err)
-				}
-				klog.Errorf("failed to check and delete stale %s file: %v", staleFile, err)
-			}
-		}
-	}
-
 	// Close the listener and fd after 1 hour timeout
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	// Since we close the fd, we don't support standalone sidecar restarts.
@@ -287,8 +244,18 @@ func (m *Mounter) createSocket(target string, logPrefix string) (net.Listener, e
 	}
 	klog.V(4).Infof("Chown on targetSocketPath %s success", filepath.Join(emptyDirBasePath, socketName))
 
-	if err := util.SafeUnlinkAt(volDirFd, "config.yaml"); err != nil {
-		klog.Errorf("checkAndDeleteConfigFile err %s", err)
+	// Clean up stale config.yaml, error, ready, and kernel-params.json files directly on the
+	// pinned volDirFd before returning the listener (so cleanup runs before the sidecar receives
+	// the FUSE file descriptor and cannot race with a symlink swap):
+	// 1. We can keep visibility into sidecar failures through subsequent NodePublishVolume calls.
+	// 2. SLOs report sidecar failures.
+	// 3. Stale error files are cleared before sidecar startup to prevent false-positive NPV failures.
+	// 4. We avoid applying stale kernel parameter configurations to new mount points.
+	// 5. A stale ready file would let the sidecar startup probe pass before gcsfuse mounts.
+	for _, staleFile := range []string{util.ConfigFileName, util.ErrorFileName, util.ReadyFileName, util.GCSFuseKernelParamsFileName} {
+		if err := util.SafeUnlinkAt(volDirFd, staleFile); err != nil {
+			klog.Errorf("failed to delete stale %s file: %v", staleFile, err)
+		}
 	}
 
 	return l, nil

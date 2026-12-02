@@ -195,6 +195,18 @@ func TestCreateSocketSymlinkBypassAndHappyPath(t *testing.T) {
 		volName := "valid-vol"
 		targetPath := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~csi", volName, "mount")
 
+		// Seed stale files to verify createSocket cleans them via pinned volDirFd.
+		emptyDirVolPath := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName, util.EmptyDirVolumesSubdir, volName)
+		if err := os.MkdirAll(emptyDirVolPath, 0o750); err != nil {
+			t.Fatalf("mkdir emptyDirVolPath: %v", err)
+		}
+		staleFiles := []string{util.ConfigFileName, util.ErrorFileName, util.ReadyFileName, util.GCSFuseKernelParamsFileName}
+		for _, f := range staleFiles {
+			if err := os.WriteFile(filepath.Join(emptyDirVolPath, f), []byte("stale"), 0o600); err != nil {
+				t.Fatalf("write stale %q: %v", f, err)
+			}
+		}
+
 		m := &Mounter{fuseSocketDir: fuseSocketDir}
 		l, err := m.createSocket(targetPath, "[test]")
 		if err != nil {
@@ -204,6 +216,12 @@ func TestCreateSocketSymlinkBypassAndHappyPath(t *testing.T) {
 			_ = l.Close()
 			m.CleanupSocket(targetPath)
 		}()
+
+		for _, f := range staleFiles {
+			if _, statErr := os.Lstat(filepath.Join(emptyDirVolPath, f)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("expected stale file %q to be deleted by createSocket, statErr=%v", f, statErr)
+			}
+		}
 
 		socketBasePath := util.GetSocketBasePath(podUID, volName, fuseSocketDir)
 		clientConn, err := net.Dial("unix", filepath.Join(socketBasePath, socketName))
