@@ -480,10 +480,13 @@ func generateTestSkip(testParams *TestParameters) string {
 
 		skipTests = append(skipTests, "oidc") // OIDC authentication requires non-managed driver features
 
-		// gRPC by default is not enabled on managed clusters yet, so the driver passes
-		// --enable-grpc-by-default=false even when the sidecar supports it.
-		// TODO: Remove once gRPC by default is enabled for managed clusters.
-		skipTests = append(skipTests, "enable-grpc-by-default", "enabled.by.default")
+		// Enable gRPC-by-default tests on managed clusters >= 1.37.3-gke.1082000.
+		supportsEnableGrpcByDefault, _ := ClusterAtLeastMinVersion(testParams.GkeClusterVersion, "" /*master version only*/, enableGrpcByDefaultMinimumVersion)
+		env := envAPIMap[testParams.APIEndpointOverride]
+		// TODO(amacaskill): Remove env check once gRPC by default is fully rolled out in prod.
+		if !supportsEnableGrpcByDefault || env == "prod" || env == "" {
+			skipTests = append(skipTests, "enable-grpc-by-default", "enabled.by.default")
+		}
 
 		supportsKernelReadAhead, _ := ClusterAtLeastMinVersion(testParams.GkeClusterVersion, testParams.GkeNodeVersion, kernelReadAheadMinimumVersion)
 		if !supportsKernelReadAhead {
