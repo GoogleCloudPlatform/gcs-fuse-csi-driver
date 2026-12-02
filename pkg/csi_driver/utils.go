@@ -20,7 +20,6 @@ package driver
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -448,11 +447,17 @@ func putExitFile(pod *corev1.Pod, targetPath string) error {
 	return nil
 }
 
+func symlinkOrInternalCode(err error) codes.Code {
+	if util.IsSymlinkError(err) {
+		return codes.PermissionDenied
+	}
+	return codes.Internal
+}
+
 func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (codes.Code, error) {
-	code := codes.Internal
 	cs, err := getSidecarContainerStatus(isInitContainer, pod)
 	if err != nil {
-		return code, err
+		return codes.Internal, err
 	}
 
 	// the sidecar container has not started, skip the check
@@ -462,43 +467,33 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, false)
 	if err != nil {
-		return code, fmt.Errorf("failed to get emptyDir path: %w", err)
+		return symlinkOrInternalCode(err), fmt.Errorf("failed to get emptyDir path: %w", err)
 	}
 
-	errorFilePath := emptyDirBasePath + "/error"
+	errorFilePath := filepath.Join(emptyDirBasePath, util.ErrorFileName)
 	klog.V(4).Infof("[Pod %v/%v] checking sidecar container error status", pod.Namespace, pod.Name)
 
-	parentDir := filepath.Dir(errorFilePath)
-
-	// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
-	// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
-	// attacks during subsequent relative operations (using unix.Openat).
-	parentFd, err := unix.Open(parentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	errMsg, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return codes.OK, nil
-		}
-		return code, fmt.Errorf("failed to open parent directory %q: %w", parentDir, err)
-	}
-	defer unix.Close(parentFd)
-
-	fd, err := unix.Openat(parentFd, filepath.Base(errorFilePath), unix.O_RDONLY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return codes.OK, nil
-		}
-		return code, fmt.Errorf("failed to open error file %q: %w", errorFilePath, err)
-	}
-
-	f := os.NewFile(uintptr(fd), errorFilePath)
-	defer f.Close()
-
-	errMsg, err := io.ReadAll(f)
-	if err != nil {
-		return code, fmt.Errorf("failed to read error file %q: %w", errorFilePath, err)
+		return symlinkOrInternalCode(err), err
 	}
 
 	return extractErrorFromGcsFuseErrorFile(errMsg)
+}
+
+func extractErrorMsgFromGcsFuseErrorFile(errorFilePath string) ([]byte, error) {
+	// Traverse every untrusted directory component below the emptyDir anchor (including
+	// ".volumes" and "<vol>") and open the error file with O_NOFOLLOW to prevent both
+	// middle-component symlink bypasses and TOCTOU symlink-swapping attacks.
+	errMsg, err := util.SafeReadFileNoFollow(errorFilePath, util.MaxEmptyDirReadBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !util.IsSymlinkError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read error file %q: %w", errorFilePath, err)
+	}
+
+	return errMsg, nil
 }
 
 func extractErrorFromGcsFuseErrorFile(errMsg []byte) (codes.Code, error) {
@@ -641,16 +636,19 @@ func PutFlagsFromDriverToTargetPath(flagMap map[string]string, targetPath string
 
 	parentDir := filepath.Dir(emptyDirBasePath)
 
-	// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
-	// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
-	// attacks during subsequent relative operations (using unix.Openat).
-	parentFd, err := unix.Open(parentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	// Walk the untrusted components below the trusted emptyDir anchor with O_NOFOLLOW,
+	// pinning the parent directory fd to prevent middle-component and TOCTOU symlink attacks.
+	anchor, relDirParts, err := util.SplitDirAtEmptyDirAnchor(parentDir)
+	if err != nil {
+		return fmt.Errorf("failed to resolve anchor for %q: %w", parentDir, err)
+	}
+	parentFd, err := util.OpenDirNoFollow(anchor, relDirParts, false, 0)
 	if err != nil {
 		return fmt.Errorf("failed to open parent directory %q: %w", parentDir, err)
 	}
 	defer unix.Close(parentFd)
 
-	fd, err := unix.Openat(parentFd, filepath.Base(fileName), unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW, 0644)
+	fd, err := unix.Openat(parentFd, filepath.Base(fileName), unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to securely open defaulting-flag file: %w", err)
 	}
