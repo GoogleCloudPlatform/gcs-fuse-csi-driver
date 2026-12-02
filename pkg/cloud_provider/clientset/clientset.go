@@ -416,11 +416,17 @@ func New(kubeconfigPath string, informerResyncDurationSec int, runController boo
 	}
 	rc.ContentType = runtime.ContentTypeProtobuf
 
-	if runController {
+	if kubeAPIQPS > 0 {
 		rc.QPS = float32(kubeAPIQPS)
-		rc.Burst = kubeAPIBurst
-		klog.Infof("KubeClient QPS: %f, Burst: %d", rc.QPS, rc.Burst)
+	} else {
+		rc.QPS = rest.DefaultQPS
 	}
+	if kubeAPIBurst > 0 {
+		rc.Burst = kubeAPIBurst
+	} else {
+		rc.Burst = rest.DefaultBurst
+	}
+	klog.Infof("KubeClient QPS: %f, Burst: %d", rc.QPS, rc.Burst)
 
 	clientset, err := kubernetes.NewForConfig(rc)
 	if err != nil {

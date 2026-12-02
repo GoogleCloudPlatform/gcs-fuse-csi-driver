@@ -18,10 +18,22 @@ limitations under the License.
 package storage
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"cloud.google.com/go/storage/control/apiv2/controlpb"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
+	"golang.org/x/oauth2"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func TestCompareBuckets(t *testing.T) {
@@ -91,5 +103,120 @@ func TestCompareBuckets(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type countingTokenSource struct {
+	calls  atomic.Int32
+	expiry time.Time
+}
+
+func (c *countingTokenSource) Token() (*oauth2.Token, error) {
+	c.calls.Add(1)
+	return &oauth2.Token{
+		AccessToken: "test-token",
+		TokenType:   "Bearer",
+		Expiry:      c.expiry,
+	}, nil
+}
+
+type fakeStorageControlServer struct {
+	controlpb.UnimplementedStorageControlServer
+}
+
+func (*fakeStorageControlServer) GetStorageLayout(_ context.Context, _ *controlpb.GetStorageLayoutRequest) (*controlpb.StorageLayout, error) {
+	return &controlpb.StorageLayout{LocationType: "multi-region"}, nil
+}
+
+func TestSetupServiceReusesToken(t *testing.T) {
+	t.Parallel()
+
+	tlsServer := httptest.NewTLSServer(nil)
+	tlsServer.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(tlsServer.Certificate())
+	serverCreds := credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: tlsServer.TLS.Certificates,
+	})
+	clientCreds := credentials.NewTLS(&tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    certPool,
+	})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	grpcServer := grpc.NewServer(grpc.Creds(serverCreds))
+	controlpb.RegisterStorageControlServer(grpcServer, &fakeStorageControlServer{})
+	go func() {
+		_ = grpcServer.Serve(lis)
+	}()
+	t.Cleanup(grpcServer.Stop)
+
+	testCases := []struct {
+		name      string
+		nilTS     bool
+		expiry    time.Time
+		wantCalls int32
+		wantErr   bool
+	}{
+		{
+			name:    "nil token source returns error",
+			nilTS:   true,
+			wantErr: true,
+		},
+		{
+			name:      "valid token is reused across setup and BucketLocationType",
+			expiry:    time.Now().Add(time.Hour),
+			wantCalls: 1,
+		},
+		{
+			name:      "expired token is refreshed on BucketLocationType",
+			expiry:    time.Now().Add(-time.Minute),
+			wantCalls: 2,
+		},
+	}
+
+	sm := &gcsServiceManager{
+		controlClientOpts: []option.ClientOption{
+			option.WithGRPCDialOption(grpc.WithTransportCredentials(clientCreds)),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ts oauth2.TokenSource
+			var countingTS *countingTokenSource
+			if !tc.nilTS {
+				countingTS = &countingTokenSource{expiry: tc.expiry}
+				ts = countingTS
+			}
+			svc, err := sm.SetupService(context.Background(), ts, lis.Addr().String())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("SetupService() error = nil, want non-nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SetupService() error = %v", err)
+			}
+			defer svc.Close()
+
+			locationType, err := svc.BucketLocationType(context.Background(), &ServiceBucket{Name: "test-bucket"})
+			if err != nil {
+				t.Fatalf("BucketLocationType() error = %v", err)
+			}
+			if locationType != "multi-region" {
+				t.Errorf("BucketLocationType() = %q, want %q", locationType, "multi-region")
+			}
+			if got := countingTS.calls.Load(); got != tc.wantCalls {
+				t.Errorf("Token() calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
 	}
 }
