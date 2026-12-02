@@ -30,6 +30,7 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/storage"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -456,5 +457,43 @@ func TestNodePublishVolumeWILabelCheck(t *testing.T) {
 		if test.expectErr != nil && !errors.Is(err, test.expectErr) {
 			t.Errorf("test %q failed:got error %q, expected error %q", test.name, err, test.expectErr)
 		}
+	}
+}
+
+func TestNodePublishVolumeSymlinkedEmptyDirReturnsPermissionDenied(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	hostVictim := filepath.Join(base, "host-victim")
+	if err := os.MkdirAll(hostVictim, 0o750); err != nil {
+		t.Fatalf("mkdir hostVictim: %v", err)
+	}
+	volumesPath := filepath.Join(base, "var/lib/kubelet/pods/test-pod/volumes")
+	emptyDirRoot := filepath.Join(volumesPath, "kubernetes.io~empty-dir", webhook.SidecarContainerTmpVolumeName)
+	if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+		t.Fatalf("mkdir emptyDirRoot: %v", err)
+	}
+	if err := os.Symlink(hostVictim, filepath.Join(emptyDirRoot, util.EmptyDirVolumesSubdir)); err != nil {
+		t.Fatalf("symlink .volumes: %v", err)
+	}
+
+	testEnv := initTestNodeServer(t)
+	_, err := testEnv.ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId:         testVolumeID,
+		TargetPath:       filepath.Join(volumesPath, "kubernetes.io~csi/test-vol/mount"),
+		VolumeCapability: testVolumeCapability,
+	})
+	if got := status.Code(err); got != codes.PermissionDenied {
+		t.Errorf("NodePublishVolume() code = %v, want %v (err: %v)", got, codes.PermissionDenied, err)
+	}
+	if len(testEnv.fm.MountPoints) != 0 {
+		t.Errorf("NodePublishVolume() created mounts %+v, want none", testEnv.fm.MountPoints)
+	}
+	entries, err := os.ReadDir(hostVictim)
+	if err != nil {
+		t.Fatalf("read hostVictim: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("NodePublishVolume() wrote through the symlink: %v", entries)
 	}
 }
