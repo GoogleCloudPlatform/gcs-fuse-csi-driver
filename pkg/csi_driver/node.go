@@ -227,6 +227,11 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return nil, status.Error(codes.FailedPrecondition, "failed to find the sidecar container in Pod spec")
 	}
 
+	// Refuse to publish if a symlink was planted in the untrusted emptyDir path.
+	if _, err := util.PrepareEmptyDir(targetPath, false); util.IsSymlinkError(err) {
+		return nil, status.Errorf(codes.PermissionDenied, "refusing to publish volume with symlink in emptyDir path %q: %v", targetPath, err)
+	}
+
 	// Register metrics collector.
 	// It is idempotent to register the same collector in node republish calls.
 	if s.driver.config.MetricsManager != nil && !disableMetricsCollection {
@@ -239,7 +244,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// notify the sidecar container to exit.
 	if !isInitContainer {
 		if err := putExitFile(pod, targetPath); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 		}
 	}
 
@@ -250,7 +255,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		if ok {
 			flagMap := map[string]string{"machine-type": machineType, "disable-autoconfig": strconv.FormatBool(shouldDisableAutoConfig)}
 			if err := PutFlagsFromDriverToTargetPath(flagMap, targetPath, FlagFileForDefaultingPath); err != nil {
-				return nil, status.Error(codes.Internal, err.Error())
+				return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 			}
 		} else {
 			klog.Warningf("Unable to fetch target node %v's machine type", node.Name)
@@ -311,7 +316,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	fuseMountOptions = removeDisallowedMountOptions(fuseMountOptions, disallowedFlags)
 	// Start to mount
 	if err = s.mounter.Mount(bucketName, targetPath, FuseMountType, fuseMountOptions); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount volume %q to target path %q: %v", bucketName, targetPath, err)
+		return nil, status.Errorf(symlinkOrInternalCode(err), "failed to mount volume %q to target path %q: %v", bucketName, targetPath, err)
 	}
 
 	klog.V(4).Infof("NodePublishVolume succeeded on volume %q to target path %q", bucketName, targetPath)
