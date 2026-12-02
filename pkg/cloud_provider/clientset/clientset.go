@@ -672,8 +672,7 @@ func (c *Clientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, err
 
 	key := namespace + "/" + name
 	v, err, _ := c.podGetGroup.Do(key, func() (any, error) {
-		// Re-check the informer cache inside singleflight in case the watch or a prior
-		// in-flight fallback already populated it.
+		// Re-check the informer cache inside singleflight in case the watch already populated it.
 		if cachedPod, cacheErr := c.podLister.Pods(namespace).Get(name); cacheErr == nil {
 			return cachedPod, nil
 		}
@@ -696,7 +695,12 @@ func (c *Clientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, err
 
 		klog.V(4).Infof("GetPodWithFallback cache miss for %s/%s; fetched via API server fallback", namespace, name)
 
-		return fetchedPod, nil
+		trimmed, trimErr := trimPodObject(fetchedPod)
+		if trimErr != nil {
+			return nil, fmt.Errorf("failed to trim pod %s/%s: %w", namespace, name, trimErr)
+		}
+
+		return trimmed, nil
 	})
 	if err != nil {
 		return nil, err

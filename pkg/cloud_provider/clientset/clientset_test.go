@@ -95,6 +95,7 @@ func TestConfigurePodLister(t *testing.T) {
 	}
 
 	foundRegularSidecar := false
+	foundAppContainer := false
 	for _, cont := range gotPod.Spec.Containers {
 		if cont.Name == webhook.GcsFuseSidecarName {
 			foundRegularSidecar = true
@@ -102,9 +103,18 @@ func TestConfigurePodLister(t *testing.T) {
 				t.Errorf("got regular sidecar image %q, want %q", cont.Image, "sidecar-regular-container-image")
 			}
 		}
+		if cont.Name == "app" {
+			foundAppContainer = true
+			if cont.Image != "" {
+				t.Errorf("got app container image %q, want empty string (trimmed)", cont.Image)
+			}
+		}
 	}
 	if !foundRegularSidecar {
 		t.Errorf("expected non-native sidecar in Spec.Containers to be preserved")
+	}
+	if !foundAppContainer {
+		t.Errorf("expected app container in Spec.Containers to be present")
 	}
 
 	if diff := cmp.Diff(wantAnnotations, gotPod.Annotations); diff != "" {
@@ -369,6 +379,17 @@ func TestGetPodFallbackSingleflight(t *testing.T) {
 		if gotPods[i].Spec.ServiceAccountName != "custom-sa" {
 			t.Errorf("caller %d: got ServiceAccountName %q, want %q", i, gotPods[i].Spec.ServiceAccountName, "custom-sa")
 		}
+		if gotPods[i].ManagedFields != nil {
+			t.Errorf("caller %d: expected ManagedFields to be trimmed, got %+v", i, gotPods[i].ManagedFields)
+		}
+		if len(gotPods[i].Spec.Containers) != 1 || gotPods[i].Spec.Containers[0].Image != "" {
+			t.Errorf("caller %d: expected non-mounter container image to be trimmed, got %+v", i, gotPods[i].Spec.Containers)
+		}
+		if len(gotPods[i].Spec.InitContainers) != 2 ||
+			gotPods[i].Spec.InitContainers[0].Image != "sidecar-image" ||
+			gotPods[i].Spec.InitContainers[1].Image != "" {
+			t.Errorf("caller %d: unexpected trimmed InitContainers: %+v", i, gotPods[i].Spec.InitContainers)
+		}
 	}
 
 	if got := getCalls.Load(); got != 1 {
@@ -378,7 +399,7 @@ func TestGetPodFallbackSingleflight(t *testing.T) {
 		t.Errorf("observed ResourceVersions mismatch (-want +got):\n%s", diff)
 	}
 
-	// Mutating one caller's returned Pod must not affect other callers or the cached Pod.
+	// Mutating one caller's returned Pod must not affect other callers.
 	gotPods[0].Annotations["mutated"] = "true"
 	if _, exists := gotPods[1].Annotations["mutated"]; exists {
 		t.Errorf("mutating caller 0 pod leaked into caller 1 pod")

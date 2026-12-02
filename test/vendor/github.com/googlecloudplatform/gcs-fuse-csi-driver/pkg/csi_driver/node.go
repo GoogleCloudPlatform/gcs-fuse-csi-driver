@@ -441,7 +441,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	defer s.volumeLocks.Release(targetPath)
 
 	// Rate limit NodePublishVolume calls to avoid kube API throttling for sidecar mode.
-	// Applied after GetPod, argument validation, and target-path lock acquisition so
+	// Applied after GetPodWithFallback, argument validation, and target-path lock acquisition so
 	// early failures and duplicate in-flight requests do not drain rate-limiter tokens.
 	if err := s.limiter.Wait(ctx); err != nil {
 		return nil, status.Errorf(codes.Aborted, "NodePublishVolume request is aborted due to rate limit: %v", err)
