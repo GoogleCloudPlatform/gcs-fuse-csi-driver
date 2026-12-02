@@ -945,7 +945,7 @@ func TestEmitMetricFamily(t *testing.T) {
 
 	counterType := dto.MetricType_COUNTER
 	val := float64(42.0)
-	name := "test_metric"
+	name := "fs_ops_count"
 	help := "test help string"
 
 	strPtr := func(s string) *string { return &s }
@@ -1019,6 +1019,24 @@ func TestEmitMetricFamily(t *testing.T) {
 				"pod_uid":        "",
 			},
 		},
+		{
+			name:        "unrecognized metric family name is dropped",
+			constLabels: defaultConstLabels,
+			metricFamily: &dto.MetricFamily{
+				Name: strPtr("spoofed_series"),
+				Help: &help,
+				Type: &counterType,
+				Metric: []*dto.Metric{
+					{
+						Label: []*dto.LabelPair{
+							{Name: strPtr("victim_ns"), Value: strPtr("kube-system")},
+						},
+						Counter: &dto.Counter{Value: &val},
+					},
+				},
+			},
+			expectedEmits: 0,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1062,6 +1080,31 @@ func TestEmitMetricFamily(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTransformMetricFamilyDropsUnrecognizedName(t *testing.T) {
+	t.Parallel()
+
+	counterType := dto.MetricType_COUNTER
+	c := &metricsCollector{constLabels: map[string]string{"pod_name": "test-pod"}}
+	for _, tc := range []struct {
+		metric string
+		want   bool
+	}{
+		{metric: "fs_ops_count", want: true},
+		{metric: "volume_gcs_read_count", want: true},
+		{metric: "spoofed_series", want: false},
+		{metric: "volume_spoofed_series", want: false},
+	} {
+		mf := &dto.MetricFamily{
+			Name:   proto.String(tc.metric),
+			Type:   &counterType,
+			Metric: []*dto.Metric{{Counter: &dto.Counter{Value: proto.Float64(1)}}},
+		}
+		if got := c.transformMetricFamily(mf); got != tc.want {
+			t.Errorf("transformMetricFamily(%q) = %v, want %v", tc.metric, got, tc.want)
+		}
 	}
 }
 
@@ -1110,7 +1153,7 @@ func TestEmitMetricFamilySkipsInvalidMetricWithoutPanic(t *testing.T) {
 }
 
 func BenchmarkEmitMetricFamily(b *testing.B) {
-	name := "test_metric"
+	name := "fs_test_metric"
 	help := "test help"
 	metricType := dto.MetricType_COUNTER
 	val := float64(42.0)
@@ -1728,22 +1771,22 @@ func registerRecordingMounts(t *testing.T, mm *manager, fakeClientset *clientset
 func TestTruncatedMountScrape(t *testing.T) {
 	t.Parallel()
 
-	const payload = `# HELP truncated_ops_count The cumulative number of ops processed.
-# TYPE truncated_ops_count counter
-truncated_ops_count{fs_op="Read"} 7
-# HELP truncated_ops_latencies The cumulative distribution of file system operation latencies.
-# TYPE truncated_ops_latencies histogram
-truncated_ops_latencies_bucket{fs_op="Read",le="1"} 3
-truncated_ops_latencies_bucket{fs_op="Read",le="+Inf"} 5
-truncated_ops_latencies_sum{fs_op="Read"} 10
-truncated_ops_latencies_count{fs_op="Read"} 5
+	const payload = `# HELP fs_truncated_ops_count The cumulative number of ops processed.
+# TYPE fs_truncated_ops_count counter
+fs_truncated_ops_count{fs_op="Read"} 7
+# HELP fs_truncated_ops_latencies The cumulative distribution of file system operation latencies.
+# TYPE fs_truncated_ops_latencies histogram
+fs_truncated_ops_latencies_bucket{fs_op="Read",le="1"} 3
+fs_truncated_ops_latencies_bucket{fs_op="Read",le="+Inf"} 5
+fs_truncated_ops_latencies_sum{fs_op="Read"} 10
+fs_truncated_ops_latencies_count{fs_op="Read"} 5
 `
 	// The text body is cut off in the middle of the histogram, after the complete counter family.
 	textFormat := expfmt.NewFormat(expfmt.TypeTextPlain)
-	textPartial := []byte(payload[:strings.Index(payload, `truncated_ops_latencies_bucket{fs_op="Read",le="+Inf"}`)])
+	textPartial := []byte(payload[:strings.Index(payload, `fs_truncated_ops_latencies_bucket{fs_op="Read",le="+Inf"}`)])
 	// The protobuf body is cut off in the middle of the second MetricFamily message.
 	protoFormat := protoDelimFormat()
-	first := encodeFamilies(t, payload[:strings.Index(payload, "# HELP truncated_ops_latencies")], protoFormat)
+	first := encodeFamilies(t, payload[:strings.Index(payload, "# HELP fs_truncated_ops_latencies")], protoFormat)
 	full := encodeFamilies(t, payload, protoFormat)
 	if !bytes.HasPrefix(full, first) || len(full) <= len(first)+8 {
 		t.Fatalf("unexpected encoding: first message is not a prefix of the full payload")
@@ -1755,7 +1798,7 @@ truncated_ops_latencies_count{fs_op="Read"} 5
 	var protoOversized bytes.Buffer
 	protoOversized.Write(first)
 	if _, err := protodelim.MarshalTo(&protoOversized, &dto.MetricFamily{
-		Name:   proto.String("truncated_ops_latencies"),
+		Name:   proto.String("fs_truncated_ops_latencies"),
 		Help:   proto.String(strings.Repeat("a", maxMetricFamilyBytes+1024)),
 		Type:   dto.MetricType_HISTOGRAM.Enum(),
 		Metric: []*dto.Metric{{Histogram: &dto.Histogram{SampleCount: proto.Uint64(5), SampleSum: proto.Float64(10)}}},
@@ -1862,10 +1905,10 @@ truncated_ops_latencies_count{fs_op="Read"} 5
 				if got := volumes("volume_fs_ops_count"); !slices.Equal(got, []string{"vol-2"}) {
 					t.Errorf("expected metrics of healthy mount vol-2 only, got volumes %v", got)
 				}
-				if _, ok := families["volume_truncated_ops_latencies"]; ok {
-					t.Errorf("expected the cut-off or oversized histogram family of mount vol-1 not to be exported, got %v", families["volume_truncated_ops_latencies"])
+				if _, ok := families["volume_fs_truncated_ops_latencies"]; ok {
+					t.Errorf("expected the cut-off or oversized histogram family of mount vol-1 not to be exported, got %v", families["volume_fs_truncated_ops_latencies"])
 				}
-				counter, ok := families["volume_truncated_ops_count"]
+				counter, ok := families["volume_fs_truncated_ops_count"]
 				if tc.wantCounter {
 					if !ok || len(counter.GetMetric()) != 1 || counter.GetMetric()[0].GetCounter().GetValue() != 7 {
 						t.Errorf("expected the complete counter family of mount vol-1 to be exported, got %v", counter)
@@ -1883,7 +1926,7 @@ func TestCollectMetricFamiliesSkipsConflictingType(t *testing.T) {
 
 	family := func(metricType dto.MetricType, op string, value float64) *dto.MetricFamily {
 		return &dto.MetricFamily{
-			Name: proto.String("ops"),
+			Name: proto.String("fs_ops"),
 			Help: proto.String("Ops."),
 			Type: metricType.Enum(),
 			Metric: []*dto.Metric{{
@@ -1909,7 +1952,7 @@ func TestCollectMetricFamiliesSkipsConflictingType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collectMetricFamilies failed: %v", err)
 	}
-	ops := collected["ops"]
+	ops := collected["fs_ops"]
 	if ops.GetType() != dto.MetricType_COUNTER || len(ops.GetMetric()) != 2 {
 		t.Fatalf("expected the 2 counter samples to be merged and the gauge skipped, got %v", ops)
 	}
@@ -1943,9 +1986,9 @@ func TestCollectMetricFamiliesSkipsConflictingType(t *testing.T) {
 				if err != nil {
 					t.Fatalf("failed to parse response: %v\nbody:\n%s", err, rec.Body.String())
 				}
-				gotOps := families["volume_ops"]
+				gotOps := families["volume_fs_ops"]
 				if gotOps.GetType() != dto.MetricType_COUNTER || len(gotOps.GetMetric()) != 2 {
-					t.Fatalf("expected 2 counter samples for volume_ops and the conflicting gauge skipped, got %v", gotOps)
+					t.Fatalf("expected 2 counter samples for volume_fs_ops and the conflicting gauge skipped, got %v", gotOps)
 				}
 				if got := []float64{gotOps.GetMetric()[0].GetCounter().GetValue(), gotOps.GetMetric()[1].GetCounter().GetValue()}; !slices.Equal(got, []float64{1, 3}) {
 					t.Errorf("expected counter values [1 3], got %v", got)
@@ -2132,16 +2175,16 @@ func TestStreamMetricsHandlerConflictingTypes(t *testing.T) {
 
 	mm, fakeClientset := newStreamTestManager(t, false)
 	registerFakeMounts(t, mm, fakeClientset, []fakeMount{
-		{podUID: "uid-1", podName: "pod-1", volumeName: "vol-1", handler: staticPayloadHandler(`# HELP conflicting_metric A metric.
-# TYPE conflicting_metric counter
-conflicting_metric{op="a"} 1
+		{podUID: "uid-1", podName: "pod-1", volumeName: "vol-1", handler: staticPayloadHandler(`# HELP fs_conflicting_metric A metric.
+# TYPE fs_conflicting_metric counter
+fs_conflicting_metric{op="a"} 1
 `, nil)},
-		{podUID: "uid-2", podName: "pod-2", volumeName: "vol-2", handler: staticPayloadHandler(`# HELP conflicting_metric A metric.
-# TYPE conflicting_metric gauge
-conflicting_metric{op="a"} 2
-# HELP other_metric Another metric.
-# TYPE other_metric gauge
-other_metric{op="a"} 3
+		{podUID: "uid-2", podName: "pod-2", volumeName: "vol-2", handler: staticPayloadHandler(`# HELP fs_conflicting_metric A metric.
+# TYPE fs_conflicting_metric gauge
+fs_conflicting_metric{op="a"} 2
+# HELP fs_other_metric Another metric.
+# TYPE fs_other_metric gauge
+fs_other_metric{op="a"} 3
 `, nil)},
 	})
 
@@ -2155,20 +2198,20 @@ other_metric{op="a"} 3
 		t.Fatalf("failed to parse response with conflicting types: %v\nbody:\n%s", err, body)
 	}
 
-	conflicting, ok := families["conflicting_metric"]
+	conflicting, ok := families["fs_conflicting_metric"]
 	if !ok {
-		t.Fatalf("missing conflicting_metric in response:\n%s", body)
+		t.Fatalf("missing fs_conflicting_metric in response:\n%s", body)
 	}
 	if conflicting.GetType() != dto.MetricType_COUNTER {
 		t.Errorf("expected first emitted type COUNTER to win, got %v", conflicting.GetType())
 	}
 	if len(conflicting.GetMetric()) != 1 || conflicting.GetMetric()[0].GetCounter().GetValue() != 1 {
-		t.Errorf("expected only vol-1's conflicting_metric sample, got:\n%s", body)
+		t.Errorf("expected only vol-1's fs_conflicting_metric sample, got:\n%s", body)
 	}
 
-	other, ok := families["other_metric"]
+	other, ok := families["fs_other_metric"]
 	if !ok || len(other.GetMetric()) != 1 || other.GetMetric()[0].GetGauge().GetValue() != 3 {
-		t.Errorf("expected vol-2's other_metric to still be emitted, got:\n%s", body)
+		t.Errorf("expected vol-2's fs_other_metric to still be emitted, got:\n%s", body)
 	}
 }
 
