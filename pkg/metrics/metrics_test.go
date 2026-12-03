@@ -426,18 +426,9 @@ grpc_client_attempt_started{grpc_method="google.storage.v2.Storage/ReadObject",g
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fuseSocketDir := newSocketTempDir(t)
+			emptyDirBasePath := newSocketTempDir(t)
 
-			emptyDirBasePath := filepath.Join(t.TempDir(), "emptyDir")
-			if err := os.MkdirAll(emptyDirBasePath, 0755); err != nil {
-				t.Fatalf("failed to create emptyDirBasePath: %v", err)
-			}
-
-			socketBasePath := util.GetSocketBasePath(podUID, volumeName, fuseSocketDir)
-			if err := os.MkdirAll(socketBasePath, 0755); err != nil {
-				t.Fatalf("failed to create socketBasePath: %v", err)
-			}
-
-			socketPath := filepath.Join(socketBasePath, SocketName)
+			socketPath := filepath.Join(emptyDirBasePath, SocketName)
 			listener, err := net.Listen("unix", socketPath)
 			if err != nil {
 				t.Fatalf("failed to listen on socket %s: %v", socketPath, err)
@@ -2644,5 +2635,393 @@ func TestDecodeMetricFamiliesMaxSize(t *testing.T) {
 	var sizeErr *protodelim.SizeTooLargeError
 	if !errors.As(gotErr, &sizeErr) {
 		t.Errorf("expected *protodelim.SizeTooLargeError, got %v", gotErr)
+	}
+}
+
+func TestDialUnixSocketNoFollowSymlinkBypassAndHappyPath(t *testing.T) {
+	t.Parallel()
+
+	// Decoy HTTP server simulating a privileged host Unix domain socket (e.g., containerd.sock).
+	decoyDir := newSocketTempDir(t)
+	decoySockPath := filepath.Join(decoyDir, SocketName)
+	decoyLn, err := net.Listen("unix", decoySockPath)
+	if err != nil {
+		t.Fatalf("failed to listen on decoy socket: %v", err)
+	}
+	var decoyHits atomic.Int32
+	decoySrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			decoyHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("# TYPE decoy_metric counter\ndecoy_metric 1\n"))
+		}),
+	}
+	go func() { _ = decoySrv.Serve(decoyLn) }()
+	t.Cleanup(func() { decoySrv.Close() })
+
+	// Helper to build a fake kubelet emptyDir root: <tmp>/gke-gcsfuse-tmp/.volumes/<vol>
+	setupEmptyDirRoot := func(t *testing.T) string {
+		t.Helper()
+		base := newSocketTempDir(t)
+		root := filepath.Join(base, util.SidecarContainerTmpVolumeName)
+		if err := os.MkdirAll(root, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", root, err)
+		}
+		return root
+	}
+
+	t.Run("symlinked_metrics_sock_rejected", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		volDir := filepath.Join(root, util.EmptyDirVolumesSubdir, "vol-a")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", volDir, err)
+		}
+		if err := os.Symlink(decoySockPath, filepath.Join(volDir, SocketName)); err != nil {
+			t.Fatalf("symlink metrics.sock: %v", err)
+		}
+
+		conn, err := dialUnixSocketNoFollow(t.Context(), volDir, SocketName)
+		if err == nil {
+			conn.Close()
+			t.Fatal("expected dial to reject symlinked metrics.sock, got nil error")
+		}
+		if !util.IsSymlinkError(err) {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("symlinked_volume_dir_rejected", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		volumesDir := filepath.Join(root, util.EmptyDirVolumesSubdir)
+		if err := os.MkdirAll(volumesDir, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", volumesDir, err)
+		}
+		volDir := filepath.Join(volumesDir, "vol-b")
+		if err := os.Symlink(decoyDir, volDir); err != nil {
+			t.Fatalf("symlink vol dir: %v", err)
+		}
+
+		conn, err := dialUnixSocketNoFollow(t.Context(), volDir, SocketName)
+		if err == nil {
+			conn.Close()
+			t.Fatal("expected dial to reject symlinked volume dir, got nil error")
+		}
+		if !util.IsSymlinkError(err) {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("symlinked_volumes_dir_rejected", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		decoyParent := newSocketTempDir(t)
+		if err := os.Symlink(decoyDir, filepath.Join(decoyParent, "vol-c")); err != nil {
+			t.Fatalf("symlink decoy child: %v", err)
+		}
+		volumesDir := filepath.Join(root, util.EmptyDirVolumesSubdir)
+		if err := os.Symlink(decoyParent, volumesDir); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		volDir := filepath.Join(volumesDir, "vol-c")
+		conn, err := dialUnixSocketNoFollow(t.Context(), volDir, SocketName)
+		if err == nil {
+			conn.Close()
+			t.Fatal("expected dial to reject symlinked .volumes dir, got nil error")
+		}
+		if !util.IsSymlinkError(err) {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+
+		// Also verify end-to-end through metricsCollector scrape that decoy receives zero requests.
+		fakeCS := clientset.NewFakeClientset()
+		fakeCS.CreatePod(clientset.FakePodConfig{
+			Name:      "evil-pod",
+			Namespace: "default",
+			PodStatus: &corev1.PodStatus{Phase: corev1.PodRunning},
+		})
+		mm := NewMetricsManager(":0", newSocketTempDir(t), 5, fakeCS, true, true, true).(*manager)
+		mm.RegisterMetricsCollector("/mnt/vol-c", "default", "evil-pod", "bucket-c", "node-1", volDir, "uid-c", "vol-c", "", "")
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		mm.sequentialMetricsHandler(rec, req)
+		if strings.Contains(rec.Body.String(), "decoy_metric") {
+			t.Errorf("decoy metric leaked into scrape output: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("static_pv_named_gke_gcsfuse_tmp_symlinked_volumes_rejected", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		decoyParent := newSocketTempDir(t)
+		if err := os.Symlink(decoyDir, filepath.Join(decoyParent, util.SidecarContainerTmpVolumeName)); err != nil {
+			t.Fatalf("symlink decoy child: %v", err)
+		}
+		volumesDir := filepath.Join(root, util.EmptyDirVolumesSubdir)
+		if err := os.Symlink(decoyParent, volumesDir); err != nil {
+			t.Fatalf("symlink .volumes: %v", err)
+		}
+
+		volDir := filepath.Join(volumesDir, util.SidecarContainerTmpVolumeName)
+		conn, err := dialUnixSocketNoFollow(t.Context(), volDir, SocketName)
+		if err == nil {
+			conn.Close()
+			t.Fatal("expected dial to reject symlinked .volumes for static PV named gke-gcsfuse-tmp, got nil error")
+		}
+		if !util.IsSymlinkError(err) {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("regular_file_not_socket_rejected", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		volDir := filepath.Join(root, util.EmptyDirVolumesSubdir, "vol-reg")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", volDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(volDir, SocketName), []byte("not a socket"), 0o600); err != nil {
+			t.Fatalf("write regular file: %v", err)
+		}
+
+		conn, err := dialUnixSocketNoFollow(t.Context(), volDir, SocketName)
+		if err == nil {
+			conn.Close()
+			t.Fatal("expected dial to reject regular file, got nil error")
+		}
+		if !strings.Contains(err.Error(), "not a Unix domain socket") {
+			t.Errorf("expected non-socket error, got: %v", err)
+		}
+	})
+
+	if hits := decoyHits.Load(); hits != 0 {
+		t.Errorf("decoy host socket received %d requests, want 0", hits)
+	}
+
+	t.Run("happy_path_legitimate_socket_in_emptydir", func(t *testing.T) {
+		root := setupEmptyDirRoot(t)
+		volDir := filepath.Join(root, util.EmptyDirVolumesSubdir, "vol-ok")
+		if err := os.MkdirAll(volDir, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", volDir, err)
+		}
+		ln, err := net.Listen("unix", filepath.Join(volDir, SocketName))
+		if err != nil {
+			t.Fatalf("listen on legitimate socket: %v", err)
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(contentTypeHeader, string(expfmt.NewFormat(expfmt.TypeTextPlain)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("# TYPE fs_ops_count counter\nfs_ops_count{fs_op=\"Read\"} 9\n"))
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { srv.Close() })
+
+		fakeCS := clientset.NewFakeClientset()
+		fakeCS.CreatePod(clientset.FakePodConfig{
+			Name:      "good-pod",
+			Namespace: "default",
+			PodStatus: &corev1.PodStatus{Phase: corev1.PodRunning},
+		})
+		mm := NewMetricsManager(":0", newSocketTempDir(t), 5, fakeCS, false, false, false).(*manager)
+		mm.RegisterMetricsCollector("/mnt/vol-ok", "default", "good-pod", "bucket-ok", "node-1", volDir, "uid-ok", "vol-ok", "", "")
+
+		mfs, err := mm.registry.Gather()
+		if err != nil {
+			t.Fatalf("Gather failed: %v", err)
+		}
+		if len(mfs) == 0 || mfs[0].GetName() != "fs_ops_count" {
+			t.Errorf("expected fs_ops_count from legitimate socket, got %v", mfs)
+		}
+	})
+}
+
+func TestScrapeResponseSizeCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oversized_text_body_rejected", func(t *testing.T) {
+		t.Parallel()
+		// Exceeds maxMetricsResponseBytes (4 MiB).
+		var sb strings.Builder
+		sb.WriteString("# HELP fs_ops_count " + strings.Repeat("a", maxMetricsResponseBytes+1024) + "\n")
+		sb.WriteString("# TYPE fs_ops_count counter\nfs_ops_count{fs_op=\"Read\"} 1\n")
+
+		// Direct ProcessMetricsData remains uncapped (used on aggregate node-wide /metrics),
+		// while wrapping with limitedMetricsReader (as scrapeMetricFamilies does) enforces the 4 MiB cap.
+		if _, err := ProcessMetricsData(strings.NewReader(sb.String())); err != nil {
+			t.Errorf("ProcessMetricsData(direct >4 MiB text) unexpected error: %v", err)
+		}
+		_, err := ProcessMetricsData(newLimitedMetricsReader(strings.NewReader(sb.String()), maxMetricsResponseBytes))
+		if !errors.Is(err, errMetricsResponseTooLarge) {
+			t.Errorf("ProcessMetricsData(limited >4 MiB text) err = %v, want %v", err, errMetricsResponseTooLarge)
+		}
+
+		// Verify through full sequentialMetricsHandler scrape that oversized mount is dropped.
+		mm, fakeCS := newStreamTestManager(t, false)
+		registerFakeMounts(t, mm, fakeCS, []fakeMount{
+			{
+				podUID:     "uid-big-text",
+				podName:    "pod-big-text",
+				volumeName: "vol-big-text",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set(contentTypeHeader, string(expfmt.NewFormat(expfmt.TypeTextPlain)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, sb.String())
+				},
+			},
+			{
+				podUID:     "uid-small",
+				podName:    "pod-small",
+				volumeName: "vol-small",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set(contentTypeHeader, string(expfmt.NewFormat(expfmt.TypeTextPlain)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "# TYPE fs_ops_count counter\nfs_ops_count{fs_op=\"Read\"} 42\n")
+				},
+			},
+		})
+		rec := httptest.NewRecorder()
+		mm.sequentialMetricsHandler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		body := rec.Body.String()
+		if strings.Contains(body, `volume_name="vol-big-text"`) {
+			t.Errorf("expected oversized text mount to be dropped, got:\n%s", body)
+		}
+		if !strings.Contains(body, `volume_name="vol-small"`) {
+			t.Errorf("expected healthy sibling mount to still be exported, got:\n%s", body)
+		}
+	})
+
+	t.Run("oversized_proto_stream_rejected", func(t *testing.T) {
+		t.Parallel()
+		// Five ~1 MiB families: each is below maxMetricFamilyBytes (2 MiB),
+		// but total stream (~5 MiB) exceeds maxMetricsResponseBytes (4 MiB).
+		var protoBuf bytes.Buffer
+		chunk := strings.Repeat("b", 1<<20)
+		for i := range 5 {
+			mf := &dto.MetricFamily{
+				Name:   proto.String(fmt.Sprintf("fs_ops_chunk_%d", i)),
+				Help:   proto.String(chunk),
+				Type:   dto.MetricType_COUNTER.Enum(),
+				Metric: []*dto.Metric{{Counter: &dto.Counter{Value: proto.Float64(float64(i + 1))}}},
+			}
+			if _, err := protodelim.MarshalTo(&protoBuf, mf); err != nil {
+				t.Fatalf("MarshalTo(%d): %v", i, err)
+			}
+		}
+		payload := protoBuf.Bytes()
+
+		for _, streamMode := range []bool{true, false} {
+			t.Run(fmt.Sprintf("stream=%v", streamMode), func(t *testing.T) {
+				mm, fakeCS := newStreamTestManagerWithOptions(t, false, streamMode)
+				registerFakeMounts(t, mm, fakeCS, []fakeMount{{
+					podUID:     "uid-proto-big",
+					podName:    "pod-proto-big",
+					volumeName: "vol-proto-big",
+					handler: func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set(contentTypeHeader, string(protoDelimFormat()))
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(payload)
+					},
+				}})
+				rec := httptest.NewRecorder()
+				mm.sequentialMetricsHandler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				body := rec.Body.String()
+				if strings.Contains(body, "fs_ops_chunk_4") {
+					t.Errorf("stream=%v: expected 5th chunk past 4 MiB cap to be dropped", streamMode)
+				}
+				if !streamMode && strings.Contains(body, "fs_ops_chunk_0") {
+					t.Errorf("stream=false: expected entire oversized proto mount to be dropped")
+				}
+			})
+		}
+	})
+}
+
+func TestHostileMetricsPayloadZeroPanics(t *testing.T) {
+	t.Parallel()
+
+	hostilePayloads := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "colliding_const_labels",
+			payload: `# TYPE fs_ops_count counter
+fs_ops_count{pod_name="evil",namespace_name="evil",volume_name="evil",bucket_name="evil",pod_uid="evil",k8s_controller_type="evil",k8s_controller_name="evil",fs_op="Read"} 1
+`,
+		},
+		{
+			name:    "invalid_metric_name_syntax",
+			payload: "123-not-a-valid-metric{pod_name=\"evil\"} 1\n",
+		},
+		{
+			name: "nan_and_malformed_histogram",
+			payload: `# TYPE fs_ops_latency histogram
+fs_ops_latency_bucket{pod_name="evil",le="NaN"} 1
+fs_ops_latency_bucket{pod_name="evil",le="1"} 5
+fs_ops_latency_sum{pod_name="evil"} NaN
+fs_ops_latency_count{pod_name="evil"} 5
+`,
+		},
+	}
+
+	for _, tc := range hostilePayloads {
+		for _, enableVolumeSchema := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/volumeSchema=%v", tc.name, enableVolumeSchema), func(t *testing.T) {
+				t.Parallel()
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("metrics scrape panicked on hostile payload %q: %v", tc.name, r)
+					}
+				}()
+
+				mm, fakeCS := newStreamTestManager(t, enableVolumeSchema)
+				registerFakeMounts(t, mm, fakeCS, []fakeMount{{
+					podUID:     "uid-hostile",
+					podName:    "real-pod",
+					volumeName: "real-vol",
+					handler: func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set(contentTypeHeader, string(expfmt.NewFormat(expfmt.TypeTextPlain)))
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, tc.payload)
+					},
+				}})
+
+				// Path 1: Legacy prometheus.Registry.Gather() (Collect -> emitMetricFamily -> NewConst*)
+				constLabelNames := map[string]bool{
+					"pod_name":       true,
+					"namespace_name": true,
+					"volume_name":    true,
+					"bucket_name":    true,
+				}
+				if enableVolumeSchema {
+					constLabelNames["k8s_controller_type"] = true
+					constLabelNames["k8s_controller_name"] = true
+				} else {
+					constLabelNames["pod_uid"] = true
+				}
+				mfs, err := mm.registry.Gather()
+				if err != nil {
+					t.Fatalf("registry.Gather() returned unexpected error: %v", err)
+				}
+				for _, mf := range mfs {
+					for _, m := range mf.GetMetric() {
+						for _, lp := range m.GetLabel() {
+							if constLabelNames[lp.GetName()] && lp.GetValue() == "evil" {
+								t.Errorf("registry.Gather() leaked attacker constLabel %s=%q", lp.GetName(), lp.GetValue())
+							}
+						}
+					}
+				}
+
+				// Path 2: sequentialMetricsHandler (encodeMetricFamilies -> transformMetricFamily)
+				rec := httptest.NewRecorder()
+				mm.sequentialMetricsHandler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				body := rec.Body.String()
+				for k := range constLabelNames {
+					if strings.Contains(body, k+`="evil"`) {
+						t.Errorf("sequentialMetricsHandler leaked attacker constLabel %s=\"evil\": %s", k, body)
+					}
+				}
+			})
+		}
 	}
 }

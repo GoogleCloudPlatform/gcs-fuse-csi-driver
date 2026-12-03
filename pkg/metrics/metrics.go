@@ -30,14 +30,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protodelim"
@@ -100,7 +99,45 @@ const (
 	// maxMetricFamilyBytes is the maximum wire size of a single delimited protobuf MetricFamily message
 	// accepted from a sidecar metrics endpoint.
 	maxMetricFamilyBytes = 2 << 20 // 2 MiB
+
+	// maxMetricsResponseBytes is the maximum total HTTP response body size accepted from a single
+	// sidecar metrics scrape (across both protobuf and text formats) to bound node-driver memory.
+	maxMetricsResponseBytes = 4 << 20 // 4 MiB
 )
+
+var errMetricsResponseTooLarge = fmt.Errorf("metrics response exceeds maximum allowed size of %d bytes", maxMetricsResponseBytes)
+
+// limitedMetricsReader enforces a hard cap on bytes read from a sidecar metrics response body,
+// returning errMetricsResponseTooLarge as soon as the stream exceeds limit bytes.
+type limitedMetricsReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func newLimitedMetricsReader(r io.Reader, limit int64) *limitedMetricsReader {
+	return &limitedMetricsReader{r: r, remaining: limit}
+}
+
+func (l *limitedMetricsReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, errMetricsResponseTooLarge
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
+	}
+	n, err := l.r.Read(p)
+	if int64(n) > l.remaining {
+		l.remaining = 0
+		l.exceeded = true
+		return 0, errMetricsResponseTooLarge
+	}
+	l.remaining -= int64(n)
+	return n, err
+}
 
 var gzipPool = sync.Pool{
 	New: func() any {
@@ -524,12 +561,6 @@ var (
 
 // RegisterMetricsCollector registers the metrics collector. It is idempotent to register the same collector.
 func (mm *manager) RegisterMetricsCollector(mountPath, podNamespace, podName, bucketName, nodeName, emptyDirBasePath, podUID, volumeName, k8sControllerType, k8sControllerName string) {
-	socketBasePath := util.GetSocketBasePath(podUID, volumeName, mm.fuseSocketDir)
-	if err := os.Symlink(emptyDirBasePath, socketBasePath); err != nil && !os.IsExist(err) {
-		klog.Errorf("failed to create symbolic link to path %q: %v", socketBasePath, err)
-		return
-	}
-
 	// Lock the number of registered collectors while we attempt to register a new collector.
 	mm.mutex.Lock()
 	defer mm.mutex.Unlock()
@@ -568,7 +599,7 @@ func (mm *manager) RegisterMetricsCollector(mountPath, podNamespace, podName, bu
 
 	policy := newMetricSchemaPolicy(mm.enableGcsFuseVolumeMetricsSchema)
 	constLabels := policy.BuildConstLabels(podName, podNamespace, volumeName, bucketName, k8sControllerType, k8sControllerName)
-	c := newMetricsCollector(socketBasePath, podNamespace, podName, podUID, volumeName, constLabels, mm.clientset, mm.streamMetrics, mm.enableGcsFuseVolumeMetricsSchema)
+	c := newMetricsCollector(emptyDirBasePath, podNamespace, podName, podUID, volumeName, constLabels, mm.clientset, mm.streamMetrics, mm.enableGcsFuseVolumeMetricsSchema)
 	c.mountPath = mountPath
 
 	// Attempt to register new metrics collector and record success.
@@ -624,8 +655,8 @@ type metricsCollector struct {
 	enableGcsFuseVolumeMetricsSchema bool
 }
 
-// newMetricsCollector returns a new Collector exposing metrics read from the give path.
-func newMetricsCollector(socketBasePath, namespace, podName, podUID, volumeName string, labels map[string]string, clientset clientset.Interface, streamMetrics bool, enableGcsFuseVolumeMetricsSchema bool) *metricsCollector {
+// newMetricsCollector returns a new Collector exposing metrics read from the given emptyDir path.
+func newMetricsCollector(emptyDirBasePath, namespace, podName, podUID, volumeName string, labels map[string]string, clientset clientset.Interface, streamMetrics bool, enableGcsFuseVolumeMetricsSchema bool) *metricsCollector {
 	c := &metricsCollector{
 		constLabels:                      labels,
 		constLabelPairs:                  sortedLabelPairs(labels),
@@ -650,13 +681,57 @@ func newMetricsCollector(socketBasePath, namespace, podName, podUID, volumeName 
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", filepath.Join(socketBasePath, SocketName))
+				return dialUnixSocketNoFollow(ctx, emptyDirBasePath, SocketName)
 			},
 		},
 	}
 
 	return c
+}
+
+// dialUnixSocketNoFollow traverses untrusted emptyDir components beneath the
+// emptyDir anchor using O_NOFOLLOW, opens socketName with O_PATH|O_NOFOLLOW,
+// verifies via fstat that the target inode is a Unix domain socket (S_IFSOCK),
+// and connects via /proc/self/fd/<fd>.
+//
+// This prevents a tenant from replacing ".volumes", "<volumeName>", or
+// "metrics.sock" with a symlink to a privileged host Unix socket (e.g.,
+// containerd.sock or csi.sock) and avoids the 108-byte AF_UNIX sun_path limit.
+func dialUnixSocketNoFollow(ctx context.Context, emptyDirBasePath, socketName string) (net.Conn, error) {
+	if emptyDirBasePath == "" {
+		return nil, errors.New("emptyDir base path is empty")
+	}
+
+	anchor, relDirParts, err := util.SplitDirAtEmptyDirAnchor(emptyDirBasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve anchor for %q: %w", emptyDirBasePath, err)
+	}
+
+	volFd, err := util.OpenDirNoFollow(anchor, relDirParts, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(volFd)
+
+	sockFd, err := unix.Openat(volFd, socketName, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open metrics socket %q in %q: %w", socketName, emptyDirBasePath, err)
+	}
+	defer unix.Close(sockFd)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(sockFd, &st); err != nil {
+		return nil, fmt.Errorf("failed to stat metrics socket %q in %q: %w", socketName, emptyDirBasePath, err)
+	}
+	if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		return nil, fmt.Errorf("%w: metrics socket %q in %q", util.ErrSymlinkDetected, socketName, emptyDirBasePath)
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFSOCK {
+		return nil, fmt.Errorf("security error: metrics socket %q in %q is not a Unix domain socket", socketName, emptyDirBasePath)
+	}
+
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d", sockFd))
 }
 
 // grpcConstLabels returns the constant labels of gRPC metric families given the constant labels of the
@@ -772,10 +847,11 @@ func (c *metricsCollector) scrapeMetricFamilies(parentCtx context.Context, timeo
 	// replies with text is still scraped correctly.
 	format := expfmt.ResponseFormat(resp.Header)
 	isProto := format.FormatType() == expfmt.TypeProtoDelim
+	limitedBodyReader := newLimitedMetricsReader(resp.Body, maxMetricsResponseBytes)
 
 	if isProto && c.streamMetrics {
 		seenFamilies := map[string]dto.MetricType{}
-		for mf, err := range decodeMetricFamilies(resp.Body) {
+		for mf, err := range decodeMetricFamilies(limitedBodyReader) {
 			if err != nil {
 				klog.Errorf("failed to decode metrics data, dropping the remaining metrics of pod %v/%v volume %q: %v", c.namespace, c.podName, c.volumeName, err)
 
@@ -802,9 +878,9 @@ func (c *metricsCollector) scrapeMetricFamilies(parentCtx context.Context, timeo
 	// missing buckets) before reporting the error, so it must not be used to emit families early.
 	var families map[string]*dto.MetricFamily
 	if isProto {
-		families, err = collectMetricFamilies(decodeMetricFamilies(resp.Body))
+		families, err = collectMetricFamilies(decodeMetricFamilies(limitedBodyReader))
 	} else {
-		families, err = ProcessMetricsData(resp.Body)
+		families, err = ProcessMetricsData(limitedBodyReader)
 	}
 	if err != nil {
 		klog.Errorf("failed to process metrics data, dropping metrics of pod %v/%v volume %q: %v", c.namespace, c.podName, c.volumeName, err)
