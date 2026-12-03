@@ -40,6 +40,7 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"golang.org/x/net/context"
 	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -6586,5 +6587,102 @@ func TestBucketLocationType(t *testing.T) {
 				t.Errorf("BucketLocationType() ctx missing deadline")
 			}
 		})
+	}
+}
+
+func TestNodePublishVolumeRateLimiterNotConsumedOnEarlyFailures(t *testing.T) {
+	t.Parallel()
+
+	fakeClient := clientset.NewFakeClientset()
+	testEnv := initTestNodeServerWithCustomClientset(t, fakeClient, false)
+	ns, ok := testEnv.ns.(*nodeServer)
+	if !ok {
+		t.Fatalf("expected *nodeServer, got %T", testEnv.ns)
+	}
+
+	const burst = 5
+	// Configure a burst of 5 with effectively zero refill during the test so any token
+	// leaked by early failures deterministically causes Round 3 to fail with codes.Aborted.
+	ns.limiter = rate.NewLimiter(rate.Every(time.Hour), burst)
+
+	baseDir := t.TempDir()
+	targetPaths := make([]string, burst+1)
+	for i := range targetPaths {
+		p := filepath.Join(baseDir, fmt.Sprintf("var/lib/kubelet/pods/test-pod-id/volumes/kubernetes.io~csi/vol-%d/mount", i))
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatalf("failed to create target path %q: %v", p, err)
+		}
+		targetPaths[i] = p
+	}
+
+	newReq := func(targetPath string) *csi.NodePublishVolumeRequest {
+		return &csi.NodePublishVolumeRequest{
+			VolumeId:         testVolumeID,
+			TargetPath:       targetPath,
+			VolumeCapability: testVolumeCapability,
+		}
+	}
+
+	// Rounds 1 & 2: 2 * burst GetPod NotFound failures must not consume any limiter tokens.
+	fakeClient.GetPodErr = apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "lagged-pod")
+	for round := range 2 {
+		for i := range burst {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			_, err := ns.NodePublishVolume(ctx, newReq(targetPaths[i]))
+			cancel()
+			if status.Code(err) != codes.NotFound {
+				t.Fatalf("round %d vol %d: got err %v (code %v), want NotFound", round, i, err, status.Code(err))
+			}
+		}
+	}
+
+	// Transient non-NotFound GetPodWithFallback errors must return codes.NotFound and consume 0 tokens.
+	fakeClient.GetPodErr = errors.New("simulated api server timeout")
+	ctxTransient, cancelTransient := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err := ns.NodePublishVolume(ctxTransient, newReq(targetPaths[0]))
+	cancelTransient()
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("transient GetPodWithFallback error: got err %v (code %v), want NotFound", err, status.Code(err))
+	}
+
+	// Early validation and duplicate target-path lock errors must also consume 0 tokens.
+	fakeClient.GetPodErr = nil
+	ctxInvalid, cancelInvalid := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxInvalid, &csi.NodePublishVolumeRequest{
+		VolumeId:   testVolumeID,
+		TargetPath: targetPaths[0],
+	})
+	cancelInvalid()
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing volume capability: got err %v, want InvalidArgument", err)
+	}
+
+	if !ns.volumeLocks.TryAcquire(targetPaths[0]) {
+		t.Fatalf("failed to pre-acquire volume lock for %q", targetPaths[0])
+	}
+	ctxLocked, cancelLocked := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxLocked, newReq(targetPaths[0]))
+	cancelLocked()
+	ns.volumeLocks.Release(targetPaths[0])
+	if status.Code(err) != codes.Aborted || strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("locked targetPath: got err %v, want Aborted volume lock error (not rate limit)", err)
+	}
+
+	// Round 3: All burst valid mounts must succeed immediately using the untouched burst tokens.
+	for i := range burst {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := ns.NodePublishVolume(ctx, newReq(targetPaths[i]))
+		cancel()
+		if err != nil {
+			t.Fatalf("round 3 vol %d: unexpected error %v", i, err)
+		}
+	}
+
+	// A (burst+1)th valid mount must still be throttled by the rate limiter.
+	ctxExtra, cancelExtra := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxExtra, newReq(targetPaths[burst]))
+	cancelExtra()
+	if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("extra valid mount: got err %v, want Aborted due to rate limit", err)
 	}
 }
