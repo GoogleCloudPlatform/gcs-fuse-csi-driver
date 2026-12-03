@@ -492,3 +492,56 @@ func TestOpenDirNoFollowConcurrentTOCTOU(t *testing.T) {
 		t.Fatalf("TOCTOU escape: victim/vhvol was created despite O_NOFOLLOW traversal (err=%v)", err)
 	}
 }
+
+func TestCheckAndDeleteStaleFileSymlinkBypass(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	victimVol := filepath.Join(base, "victim", "vhvol")
+	if err := os.MkdirAll(victimVol, 0o750); err != nil {
+		t.Fatalf("mkdir victimVol: %v", err)
+	}
+	staleNames := []string{ErrorFileName, ReadyFileName, GCSFuseKernelParamsFileName, "socket", "config.yaml"}
+	for _, name := range staleNames {
+		if err := os.WriteFile(filepath.Join(victimVol, name), []byte("precious"), 0o600); err != nil {
+			t.Fatalf("write victim file %q: %v", name, err)
+		}
+	}
+
+	podUID := "d2013878-3d56-45f9-89ec-0826612c89b6"
+	emptyDirRoot := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~empty-dir", SidecarContainerTmpVolumeName)
+	if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+		t.Fatalf("mkdir emptyDirRoot: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(base, "victim"), filepath.Join(emptyDirRoot, EmptyDirVolumesSubdir)); err != nil {
+		t.Fatalf("symlink .volumes: %v", err)
+	}
+
+	untrustedDir := filepath.Join(emptyDirRoot, EmptyDirVolumesSubdir, "vhvol")
+	for _, name := range staleNames {
+		err := CheckAndDeleteStaleFile(untrustedDir, name)
+		if err == nil || !IsSymlinkError(err) {
+			t.Fatalf("CheckAndDeleteStaleFile(%q) expected symlink error, got: %v", name, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(victimVol, name)); statErr != nil {
+			t.Fatalf("victim file %q was deleted through symlinked .volumes: %v", name, statErr)
+		}
+	}
+
+	// Regression: static PV named "gke-gcsfuse-tmp" must still reject symlinked ".volumes"
+	// in both OpenEmptyDirVolume and CheckAndDeleteStaleFile.
+	staticTargetPath := filepath.Join(base, "var/lib/kubelet/pods", podUID, "volumes/kubernetes.io~csi", SidecarContainerTmpVolumeName, "mount")
+	if vFd, dFd, _, err := OpenEmptyDirVolume(staticTargetPath, true); err == nil || !IsSymlinkError(err) {
+		if vFd >= 0 {
+			_ = unix.Close(vFd)
+		}
+		if dFd >= 0 {
+			_ = unix.Close(dFd)
+		}
+		t.Fatalf("OpenEmptyDirVolume(static PV %q) expected symlink error, got: %v", SidecarContainerTmpVolumeName, err)
+	}
+	staticUntrustedDir := filepath.Join(emptyDirRoot, EmptyDirVolumesSubdir, SidecarContainerTmpVolumeName)
+	if err := CheckAndDeleteStaleFile(staticUntrustedDir, ErrorFileName); err == nil || !IsSymlinkError(err) {
+		t.Fatalf("CheckAndDeleteStaleFile(static PV %q) expected symlink error, got: %v", SidecarContainerTmpVolumeName, err)
+	}
+}
