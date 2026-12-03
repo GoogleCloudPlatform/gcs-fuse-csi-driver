@@ -188,6 +188,74 @@ func OpenDirNoFollow(anchor string, relDirParts []string, create bool, perm uint
 	return curFd, nil
 }
 
+// OpenEmptyDirVolume opens (and optionally creates) both ".volumes" and
+// ".volumes/<volumeName>" beneath the pod's gke-gcsfuse-tmp emptyDir root using
+// component-wise O_NOFOLLOW traversal, returning pinned directory file
+// descriptors for both directories along with the volume's emptyDir base path.
+//
+// Callers must close both returned file descriptors via unix.Close.
+func OpenEmptyDirVolume(targetPath string, create bool) (volumesFd, volDirFd int, emptyDirBasePath string, err error) {
+	_, volumeName, err := ParsePodIDVolumeFromTargetpath(targetPath)
+	if err != nil {
+		return -1, -1, "", fmt.Errorf("failed to parse volume name from target path %q: %w", targetPath, err)
+	}
+	if err := validatePathComponent(volumeName); err != nil {
+		return -1, -1, "", fmt.Errorf("invalid volume name in target path %q: %w", targetPath, err)
+	}
+
+	emptyDirBasePath = emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/%v/$1", SidecarContainerTmpVolumeName, EmptyDirVolumesSubdir))
+	emptyDirRoot := filepath.Dir(filepath.Dir(emptyDirBasePath))
+
+	if create {
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			return -1, -1, "", fmt.Errorf("mkdir failed for emptyDir root %q: %w", emptyDirRoot, err)
+		}
+	}
+
+	volumesFd, err = OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir}, create, 0o750)
+	if err != nil {
+		return -1, -1, "", fmt.Errorf("failed to open emptyDir volumes directory for %q: %w", emptyDirBasePath, err)
+	}
+
+	if create {
+		if mkErr := unix.Mkdirat(volumesFd, volumeName, 0o750); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+			_ = unix.Close(volumesFd)
+			return -1, -1, "", fmt.Errorf("failed to create volume directory %q: %w", emptyDirBasePath, mkErr)
+		}
+	}
+
+	volDirFd, openErr := unix.Openat(volumesFd, volumeName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if openErr != nil {
+		if errors.Is(openErr, unix.ELOOP) {
+			_ = unix.Close(volumesFd)
+			return -1, -1, "", fmt.Errorf("%w: path %q: %w", ErrSymlinkDetected, emptyDirBasePath, openErr)
+		}
+		if errors.Is(openErr, unix.ENOTDIR) {
+			var st unix.Stat_t
+			if statErr := unix.Fstatat(volumesFd, volumeName, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil && (st.Mode&unix.S_IFMT) == unix.S_IFLNK {
+				_ = unix.Close(volumesFd)
+				return -1, -1, "", fmt.Errorf("%w: path %q: %w", ErrSymlinkDetected, emptyDirBasePath, unix.ELOOP)
+			}
+		}
+		_ = unix.Close(volumesFd)
+		return -1, -1, "", fmt.Errorf("failed to open volume directory %q: %w", emptyDirBasePath, openErr)
+	}
+
+	return volumesFd, volDirFd, emptyDirBasePath, nil
+}
+
+// SafeUnlinkAt unlinks fileName directly inside an already-pinned directory
+// descriptor using unix.Unlinkat. Missing files (ENOENT) are ignored.
+func SafeUnlinkAt(dirFd int, fileName string) error {
+	if err := validatePathComponent(fileName); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(dirFd, fileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("failed to unlink %q: %w", fileName, err)
+	}
+	return nil
+}
+
 // SafeReadFileNoFollow reads filePath without following symlinks on any untrusted
 // directory component below the emptyDir anchor or on the leaf file itself.
 // It also refuses non-regular files (such as FIFOs or devices) and caps reads at
