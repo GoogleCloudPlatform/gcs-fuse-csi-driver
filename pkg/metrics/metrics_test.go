@@ -1094,6 +1094,7 @@ func TestTransformMetricFamilyDropsUnrecognizedName(t *testing.T) {
 	}{
 		{metric: "fs_ops_count", want: true},
 		{metric: "volume_gcs_read_count", want: true},
+		{metric: "go_goroutines", want: true},
 		{metric: "spoofed_series", want: false},
 		{metric: "volume_spoofed_series", want: false},
 	} {
