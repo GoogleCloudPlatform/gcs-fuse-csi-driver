@@ -51,6 +51,7 @@ const (
 	MinGCSFuseFuseMaxRequestSizeVersion      = "v3.11.2-gke.0"
 	MinGCSFuseNewMetricsSchemaVersion        = "v3.13.0-gke.0"
 	MinGCSFuseEnableGrpcByDefaultVersion     = "v4.0.0-gke.0"
+	MinGCSFuseNewVolumeMetricsVersion        = "v4.0.0-gke.0"
 
 	GcsfuseVersionVarName    = "gcsfuse-version"
 	GkeClusterVersionVarName = "gke-cluster-version"

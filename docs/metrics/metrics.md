@@ -107,6 +107,13 @@ Below is a list of supported Google Cloud Storage FUSE metrics:
 - file_cache_read_count
 - file_cache_read_bytes_count
 - file_cache_read_latencies
+- fs_read_bytes_count
+- fs_streaming_write_fallback_count
+- metadata_cache_read_count
+- metadata_cache_size
+- read_block_sizes
+
+Note: `fs_read_bytes_count`, `fs_streaming_write_fallback_count`, `metadata_cache_read_count`, `metadata_cache_size`, and `read_block_sizes` require GCSFuse v4.0.0 or later.
 
 See the [Google Cloud Storage FUSE Metrics documentation](https://github.com/GoogleCloudPlatform/gcsfuse/blob/master/docs/metrics.md) for detailed explanation.
 

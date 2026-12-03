@@ -69,6 +69,15 @@ var expectedGrpcMetricNames = []string{
 	"grpc_lb_rls_failed_picks",
 }
 
+// newVolumeMetricNames are emitted by GCSFuse >= utils.MinGCSFuseNewVolumeMetricsVersion.
+var newVolumeMetricNames = []string{
+	"fs_read_bytes_count",
+	"metadata_cache_read_count",
+	"metadata_cache_size",
+	"read_block_sizes",
+	"fs_streaming_write_fallback_count",
+}
+
 type gcsFuseCSIMetricsTestSuite struct {
 	tsInfo storageframework.TestSuiteInfo
 }
@@ -175,6 +184,23 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 	}
 	useNewMetricsSchema := hasNewMetricsSchema()
 
+	hasNewVolumeMetrics := func() bool {
+		gcsfuseVersionStr := specs.GetGCSFuseVersion()
+		_, branch := utils.GCSFuseBranch(gcsfuseVersionStr)
+		if branch == utils.MasterBranchName {
+			return true
+		}
+
+		if gcsfuseVersionStr == "" {
+			return false
+		}
+
+		gcsfuseVersion := version.MustParseSemantic(gcsfuseVersionStr)
+
+		return gcsfuseVersion.AtLeast(version.MustParseSemantic(utils.MinGCSFuseNewVolumeMetricsVersion))
+	}
+	useNewVolumeMetrics := hasNewVolumeMetrics()
+
 	verifyMetrics := func(tPod *specs.TestPod, volumeResource *storageframework.VolumeResource, mountPath, volumeName, expectedControllerType, expectedControllerName string, expectMetrics bool) {
 		ginkgo.By("Running file operations on the volume")
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mount | grep %v | grep rw,", mountPath))
@@ -195,6 +221,10 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 		// Read file A again.
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("cat %v/%v", mountPath, fileName))
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("cat %v/%v", mountPath, fileName))
+
+		// Append to the existing non-empty file A. Streaming writes do not support appending to
+		// an existing non-empty object, so GCSFuse falls back to staged writes (fs_streaming_write_fallback_count).
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("echo 'more' >> %v/%v", mountPath, fileName))
 
 		// Create a new file B using gcsfuse.
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("touch %v/testfile", mountPath))
@@ -305,6 +335,9 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 				metricsToVerify = append(metricsToVerify, expectedGrpcMetricNames...)
 			}
 		}
+		if useNewVolumeMetrics {
+			metricsToVerify = append(metricsToVerify, newVolumeMetricNames...)
+		}
 
 		for _, metricName := range metricsToVerify {
 			isGrpc := strings.HasPrefix(metricName, "grpc_")
@@ -325,7 +358,9 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 
 			// Skip the gcs_reader_count validation if Zonal Bucket is enabled.
 			// TODO(uriel-guzman): Remove once the GCSFuse bug is fixed.
-			if !gcsfuseDriver.EnableZB || metricName != "gcs_reader_count" {
+			// Skip the fs_streaming_write_fallback_count validation if Zonal Bucket is enabled, since
+			// appends to existing objects in zonal buckets may not fall back from streaming writes.
+			if !gcsfuseDriver.EnableZB || (metricName != "gcs_reader_count" && metricName != "fs_streaming_write_fallback_count") {
 				if expectMetrics {
 					matcher := gomega.BeNumerically(">", 0)
 					expectedCountMsg := "expected count > 0"
