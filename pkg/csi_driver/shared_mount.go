@@ -547,7 +547,7 @@ func checkMounterPodErrorFile(emptyDirPath string) (codes.Code, error) {
 	errorFilePath := filepath.Join(emptyDirPath, util.ErrorFileName)
 	errMsg, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
 	if err != nil {
-		return codes.Internal, err
+		return symlinkOrInternalCode(err), err
 	}
 
 	return extractErrorFromGcsFuseErrorFile(errMsg)
