@@ -40,6 +40,7 @@ const (
 
 	// mount options that both CSI mounter and sidecar mounter should understand.
 	DisableMetricsForGKE = "disable-metrics-for-gke"
+	ConfigFileName       = "config.yaml"
 	ErrorFileName        = "error"
 )
 
@@ -205,41 +206,20 @@ func GetSocketBasePath(targetPath, fuseSocketDir string) string {
 }
 
 func CheckAndDeleteStaleFile(dirPath, fileName string) error {
+	if dirPath == "" {
+		return fmt.Errorf("empty directory path for stale file %q", fileName)
+	}
+	if err := validatePathComponent(fileName); err != nil {
+		return fmt.Errorf("invalid stale file name %q: %w", fileName, err)
+	}
+
+	// Traverse untrusted components under gke-gcsfuse-tmp with O_NOFOLLOW and
+	// unlink via unix.Unlinkat on the pinned directory descriptor so a swapped
+	// ".volumes" or "<vol>" symlink cannot redirect privileged file deletion.
 	filePath := filepath.Join(dirPath, fileName)
-
-	// Use os.Stat to check for file existence.
-	if _, err := os.Stat(filePath); err != nil {
-		if os.IsNotExist(err) {
-			// File does not exist.
-			klog.V(4).Infof("File '%s' not found in '%s'. No action needed.", fileName, dirPath)
-
-			return nil
-		}
-		// Other error occurred (e.g., permissions issue, directory not found)
-		return fmt.Errorf("error checking for stale file '%s' in '%s': %w", fileName, dirPath, err)
+	if err := SafeUnlinkFileNoFollow(filePath); err != nil {
+		return fmt.Errorf("failed to delete stale file %q: %w", filePath, err)
 	}
 
-	// Stale file exists.
-	klog.V(4).Infof("File '%s' found in '%s'. Attempting to delete...", fileName, dirPath)
-
-	// Delete the file.
-	if deleteErr := os.Remove(filePath); deleteErr != nil {
-		return fmt.Errorf("failed to delete file '%s': %w", filePath, deleteErr)
-	}
-	klog.Infof("Stale file '%s' successfully deleted", fileName)
-
-	return nil
-}
-
-// CheckNotSymlink verifies that the given path is not a symbolic link.
-// This is used to prevent TOCTOU symlink takeover attacks.
-func CheckNotSymlink(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("failed to stat path %q: %w", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: path %q is a symlink", path)
-	}
 	return nil
 }
