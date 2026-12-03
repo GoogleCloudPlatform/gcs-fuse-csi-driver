@@ -74,6 +74,16 @@ func TestExtractErrorFromGcsFuseErrorFile(t *testing.T) {
 				expectedCode: codes.InvalidArgument,
 			},
 			{
+				name:         "unknown config key error",
+				errorMessage: []byte("Error: error while unmarshalling config: decoding failed due to the following error(s):\n\n'cfg.Config' has invalid keys: unknown-key"),
+				expectedCode: codes.InvalidArgument,
+			},
+			{
+				name:         "config unmarshalling type error",
+				errorMessage: []byte("Error: error while unmarshalling config: decoding failed due to the following error(s):\n\n'file-cache.max-size-mb' expected type 'int64', got unconvertible type 'string'"),
+				expectedCode: codes.InvalidArgument,
+			},
+			{
 				name:         "bucket doesn't exist error",
 				errorMessage: []byte("something went wrong: bucket doesn't exist"),
 				expectedCode: codes.NotFound,
