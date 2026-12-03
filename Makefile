@@ -381,6 +381,7 @@ unit-test:
 	if [ -n "$$PKGS" ]; then \
 		go test -v -mod=vendor -timeout 30s -cover $$PKGS; \
 	fi
+	cd test && go test -mod=readonly -v -timeout 30s -cover ./e2e/utils/
 
 sanity-test:
 	# Note: Any go commands inside the test/ directory must explicitly specify -mod=readonly.
