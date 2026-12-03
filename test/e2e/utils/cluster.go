@@ -52,6 +52,7 @@ var (
 	gcsfuseProfilesMinimumVersion               = version.MustParseGeneric("1.35.1")
 	cloudProfilerMinimumVersion                 = version.MustParseGeneric("1.36.1")
 	errorFileCleanUpMinimumVersion              = version.MustParseGeneric("1.36.0")
+	enableGrpcByDefaultMinimumVersion           = version.MustParseSemantic("1.37.3-gke.1082000")
 )
 
 // Capacity Advisor settings for queryCapacityAdvice.
@@ -506,10 +507,22 @@ func hasNodeVersionSkew(clusterVersion, nodeVersion string) bool {
 	return cv.Major() != nv.Major() || cv.Minor() != nv.Minor()
 }
 
+// parseVersionForComparison uses ParseSemantic when minVersion includes a pre-release
+// suffix (e.g., "-gke.1082000") since ParseGeneric ignores pre-release build numbers;
+// otherwise it uses ParseGeneric so existing Major.Minor.Patch comparisons are preserved.
+func parseVersionForComparison(v string, minVersion *version.Version) (*version.Version, error) {
+	if minVersion != nil && minVersion.PreRelease() != "" {
+		if parsed, err := version.ParseSemantic(v); err == nil {
+			return parsed, nil
+		}
+	}
+	return version.ParseGeneric(v)
+}
+
 func ClusterAtLeastMinVersion(clusterVersion, nodeVersion string, minVersion *version.Version) (bool, error) {
 	supportsFeature := false
 	if clusterVersion != "" {
-		parsedClusterVersion, err := version.ParseGeneric(clusterVersion)
+		parsedClusterVersion, err := parseVersionForComparison(clusterVersion, minVersion)
 		if err != nil {
 			return false, err
 		}
@@ -517,7 +530,7 @@ func ClusterAtLeastMinVersion(clusterVersion, nodeVersion string, minVersion *ve
 			supportsFeature = true
 
 			if nodeVersion != "" {
-				parsedNodeVersion, err := version.ParseGeneric(nodeVersion)
+				parsedNodeVersion, err := parseVersionForComparison(nodeVersion, minVersion)
 				if err != nil {
 					return false, err
 				}
