@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/semver"
+	"golang.org/x/sys/unix"
 	compute "google.golang.org/api/compute/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -62,6 +63,7 @@ const (
 	FileCacheMediumConst                = "file-cache-medium"
 	EnableGCSFuseKernelParams           = "enable-gcsfuse-kernel-params"
 	GCSFuseKernelParamsFileName         = "kernel-params.json"
+	ConfigFileName                      = "config.yaml"
 	ErrorFileName                       = "error"
 	ReadyFileName                       = "ready"
 	MediumRAM                           = "ram"
@@ -229,16 +231,38 @@ func ParsePodIDVolumeFromTargetpath(targetPath string) (string, string, error) {
 }
 
 func PrepareEmptyDir(targetPath string, createEmptyDir bool) (string, error) {
-	_, _, err := ParsePodIDVolumeFromTargetpath(targetPath)
+	_, volumeName, err := ParsePodIDVolumeFromTargetpath(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse volume name from target path %q: %w", targetPath, err)
 	}
+	if err := validatePathComponent(volumeName); err != nil {
+		return "", fmt.Errorf("invalid volume name in target path %q: %w", targetPath, err)
+	}
 
-	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/.volumes/$1", SidecarContainerTmpVolumeName))
+	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/%v/$1", SidecarContainerTmpVolumeName, EmptyDirVolumesSubdir))
+	emptyDirRoot := filepath.Dir(filepath.Dir(emptyDirBasePath))
 
 	if createEmptyDir {
-		if err := os.MkdirAll(emptyDirBasePath, 0o750); err != nil {
+		// Ensure the trusted kubelet emptyDir root exists (no-op in production where
+		// kubelet pre-creates gke-gcsfuse-tmp; supports synthetic temp trees in tests).
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			return "", fmt.Errorf("mkdir failed for emptyDir root %q: %w", emptyDirRoot, err)
+		}
+		// Walk/create ".volumes/<volumeName>" component-by-component with O_NOFOLLOW
+		// so a tenant-swapped ".volumes" symlink cannot redirect directory creation.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, true, 0o750)
+		if err != nil {
 			return "", fmt.Errorf("mkdir failed for path %q: %w", emptyDirBasePath, err)
+		}
+		_ = unix.Close(dirFd)
+	} else {
+		// Even when not creating directories, reject any symlink planted at ".volumes"
+		// or "<volumeName>" if the emptyDir root already exists on disk.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, false, 0)
+		if err == nil {
+			_ = unix.Close(dirFd)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("failed to verify emptyDir path %q: %w", emptyDirBasePath, err)
 		}
 	}
 
@@ -263,28 +287,20 @@ func GetSocketBasePath(podUID, volumeName, fuseSocketDir string) string {
 }
 
 func CheckAndDeleteStaleFile(dirPath, fileName string) error {
+	if dirPath == "" {
+		return fmt.Errorf("empty directory path for stale file %q", fileName)
+	}
+	if err := validatePathComponent(fileName); err != nil {
+		return fmt.Errorf("invalid stale file name %q: %w", fileName, err)
+	}
+
+	// Traverse untrusted components under gke-gcsfuse-tmp with O_NOFOLLOW and
+	// unlink via unix.Unlinkat on the pinned directory descriptor so a swapped
+	// ".volumes" or "<vol>" symlink cannot redirect privileged file deletion.
 	filePath := filepath.Join(dirPath, fileName)
-
-	// Use os.Stat to check for file existence.
-	if _, err := os.Stat(filePath); err != nil {
-		if os.IsNotExist(err) {
-			// File does not exist.
-			klog.V(4).Infof("File '%s' not found in '%s'. No action needed.", fileName, dirPath)
-
-			return nil
-		}
-		// Other error occurred (e.g., permissions issue, directory not found)
-		return fmt.Errorf("error checking for stale file '%s' in '%s': %w", fileName, dirPath, err)
+	if err := SafeUnlinkFileNoFollow(filePath); err != nil {
+		return fmt.Errorf("failed to delete stale file %q: %w", filePath, err)
 	}
-
-	// Stale file exists.
-	klog.V(4).Infof("File '%s' found in '%s'. Attempting to delete...", fileName, dirPath)
-
-	// Delete the file.
-	if deleteErr := os.Remove(filePath); deleteErr != nil {
-		return fmt.Errorf("failed to delete file '%s': %w", filePath, deleteErr)
-	}
-	klog.Infof("Stale file '%s' successfully deleted", fileName)
 
 	return nil
 }
@@ -365,19 +381,6 @@ func GetCloudProfilerServiceVersion(podName, podUID string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s_%s", podName, podUID)
-}
-
-// CheckNotSymlink verifies that the given path is not a symbolic link.
-// This is used to prevent TOCTOU symlink takeover attacks.
-func CheckNotSymlink(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("failed to stat path %q: %w", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: path %q is a symlink", path)
-	}
-	return nil
 }
 
 // IsDirMounted checks if the path is already a mount point.
