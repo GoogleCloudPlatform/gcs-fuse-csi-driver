@@ -503,6 +503,36 @@ func isGrpcMetric(name string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(name, "volume_"), "grpc_")
 }
 
+// allowedSidecarMetricPrefixes lists the metric name prefixes (ignoring any "volume_" prefix) that
+// gcsfuse and its gRPC client emit, plus the Go runtime and process metrics that gcsfuse's default
+// Prometheus registry exposes. The sidecar metrics socket lives in the pod's emptyDir, which the
+// workload can write to, so families with any other name are dropped rather than re-exported on the
+// node driver's metrics endpoint.
+var allowedSidecarMetricPrefixes = []string{
+	"buffered_read_",
+	"file_cache_",
+	"fs_",
+	"gcs_",
+	"go_",
+	"grpc_",
+	"metadata_cache_",
+	"process_",
+	"promhttp_",
+	"read_", // read_block_sizes
+}
+
+func isAllowedSidecarMetric(name string) bool {
+	trimmed := strings.TrimPrefix(name, "volume_")
+	for _, prefix := range allowedSidecarMetricPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	klog.V(6).Infof("dropping unrecognized sidecar metric family %q", name)
+
+	return false
+}
+
 func newMetricSchemaPolicy(enableGcsFuseVolumeMetricsSchema bool) MetricSchemaPolicy {
 	if enableGcsFuseVolumeMetricsSchema {
 		return volumeSchemaPolicy
@@ -1009,7 +1039,7 @@ func hasValidMetricValue(metricType dto.MetricType, metric *dto.Metric) bool {
 // transformMetricFamily normalizes the MetricFamily name and injects constLabels directly in-place
 // without allocating intermediate prometheus.Metric or prometheus.Desc wrappers.
 func (c *metricsCollector) transformMetricFamily(metricFamily *dto.MetricFamily) bool {
-	if isEmptyMetricFamily(metricFamily) {
+	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily.GetName()) {
 		return false
 	}
 
@@ -1118,7 +1148,7 @@ func newConstPrometheusMetric(desc *prometheus.Desc, metricType dto.MetricType, 
 
 // emitMetricFamily iterates MetricFamily, converts metricFamily.Metric to prometheus.Metric, and emits the metric via the given chan.
 func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch chan<- prometheus.Metric) {
-	if isEmptyMetricFamily(metricFamily) {
+	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily.GetName()) {
 		return
 	}
 	help := metricFamily.GetHelp()
