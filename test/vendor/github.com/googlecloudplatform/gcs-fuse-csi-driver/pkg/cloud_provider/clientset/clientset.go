@@ -26,9 +26,11 @@ import (
 	profilesutil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
+	"golang.org/x/sync/singleflight"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -45,6 +47,8 @@ import (
 const (
 	// PodNameIndex is the key for the indexer that indexes pods by their name.
 	PodNameIndex = "podName"
+	// podGetFallbackTimeout bounds direct API server GET fallback requests on pod informer cache misses.
+	podGetFallbackTimeout = 5 * time.Second
 )
 
 type Interface interface {
@@ -57,6 +61,7 @@ type Interface interface {
 	ConfigurePodTemplateLister(ctx context.Context)
 	ConfigureConfigMapLister(ctx context.Context, namespace string)
 	GetPod(namespace, name string) (*corev1.Pod, error)
+	GetPodWithFallback(namespace, name string) (*corev1.Pod, error)
 	GetMounterPod(namespace, name string) (*corev1.Pod, error)
 	GetMounterPodsByName(name string) ([]*corev1.Pod, error)
 	GetNode(name string) (*corev1.Node, error)
@@ -77,6 +82,7 @@ type PodInfo struct {
 type Clientset struct {
 	k8sClients                kubernetes.Interface
 	podLister                 listersv1.PodLister
+	podGetGroup               singleflight.Group
 	mounterPodLister          listersv1.PodLister
 	mounterPodInformer        cache.SharedIndexInformer
 	nodeLister                listersv1.NodeLister
@@ -521,74 +527,76 @@ func (c *Clientset) configureControllerPodLister(ctx context.Context, nodeName s
 	}
 }
 
+// trimPodObject strips unneeded fields from a node-local Pod object to optimize memory usage.
+// Used both as the Pod informer transform and for Pods fetched via the API server fallback.
+func trimPodObject(obj any) (any, error) {
+	if accessor, err := meta.Accessor(obj); err == nil {
+		if accessor.GetManagedFields() != nil {
+			accessor.SetManagedFields(nil)
+		}
+	}
+
+	// We are filtering only for relevant PodSpec info to optimize memory usage.
+	// Relevant info is for NodePublishVolume calls:
+	// https://github.com/GoogleCloudPlatform/gcs-fuse-csi-driver/blob/547cab9a9aea4cdbda581885880020fb9266dc03/pkg/csi_driver/node.go#L85
+	podObj, ok := obj.(*corev1.Pod)
+	if !ok || podObj == nil {
+		return obj, nil
+	}
+
+	newContainers := make([]corev1.Container, 0, len(podObj.Spec.Containers))
+	for _, cont := range podObj.Spec.Containers {
+		if cont.Name == util.MounterPodNamePrefix || cont.Name == webhook.GcsFuseSidecarName {
+			newContainers = append(newContainers, cont)
+			continue
+		}
+		container := corev1.Container{
+			Name:            cont.Name,
+			SecurityContext: cont.SecurityContext,
+			VolumeMounts:    cont.VolumeMounts,
+		}
+		newContainers = append(newContainers, container)
+	}
+
+	newInitContainers := make([]corev1.Container, 0, len(podObj.Spec.InitContainers))
+	for _, cont := range podObj.Spec.InitContainers {
+		if cont.Name == webhook.GcsFuseSidecarName {
+			newInitContainers = append(newInitContainers, cont)
+
+			continue
+		}
+		container := corev1.Container{
+			Name:            cont.Name,
+			SecurityContext: cont.SecurityContext,
+			VolumeMounts:    cont.VolumeMounts,
+		}
+		newInitContainers = append(newInitContainers, container)
+	}
+
+	nodeName := podObj.Spec.NodeName
+	volumes := podObj.Spec.Volumes
+	restartPolicy := podObj.Spec.RestartPolicy
+	hostNetwork := podObj.Spec.HostNetwork
+	securityContext := podObj.Spec.SecurityContext
+	serviceAccountName := podObj.Spec.ServiceAccountName
+	podObj.Spec = corev1.PodSpec{
+		NodeName:           nodeName,
+		Volumes:            volumes,
+		Containers:         newContainers,
+		InitContainers:     newInitContainers,
+		RestartPolicy:      restartPolicy,
+		HostNetwork:        hostNetwork,
+		SecurityContext:    securityContext,
+		ServiceAccountName: serviceAccountName,
+	}
+
+	return obj, nil
+}
+
 func (c *Clientset) ConfigurePodLister(ctx context.Context, nodeName string, eventHandlerFuncs *cache.ResourceEventHandlerFuncs) {
 	if c.runController {
 		c.configureControllerPodLister(ctx, nodeName, eventHandlerFuncs)
 		return
-	}
-
-	trim := func(obj interface{}) (interface{}, error) {
-		if accessor, err := meta.Accessor(obj); err == nil {
-			if accessor.GetManagedFields() != nil {
-				accessor.SetManagedFields(nil)
-			}
-		}
-
-		// We are filtering only for relevant PodSpec info to optimize memory usage.
-		// Relevant info is for NodePublishVolume calls:
-		// https://github.com/GoogleCloudPlatform/gcs-fuse-csi-driver/blob/547cab9a9aea4cdbda581885880020fb9266dc03/pkg/csi_driver/node.go#L85
-		podObj, ok := obj.(*corev1.Pod)
-		if !ok || podObj == nil {
-			return obj, nil
-		}
-
-		var newContainers []corev1.Container
-		for _, cont := range podObj.Spec.Containers {
-			if cont.Name == util.MounterPodNamePrefix {
-				newContainers = append(newContainers, cont)
-				continue
-			}
-			container := corev1.Container{
-				Name:            cont.Name,
-				SecurityContext: cont.SecurityContext,
-				VolumeMounts:    cont.VolumeMounts,
-			}
-			newContainers = append(newContainers, container)
-		}
-
-		var newInitContainers []corev1.Container
-		for _, cont := range podObj.Spec.InitContainers {
-			if cont.Name == webhook.GcsFuseSidecarName {
-				newInitContainers = append(newInitContainers, cont)
-
-				continue
-			}
-			container := corev1.Container{
-				Name:            cont.Name,
-				SecurityContext: cont.SecurityContext,
-				VolumeMounts:    cont.VolumeMounts,
-			}
-			newInitContainers = append(newInitContainers, container)
-		}
-
-		nodeName := podObj.Spec.NodeName
-		volumes := podObj.Spec.Volumes
-		restartPolicy := podObj.Spec.RestartPolicy
-		hostNetwork := podObj.Spec.HostNetwork
-		securityContext := podObj.Spec.SecurityContext
-		serviceAccountName := podObj.Spec.ServiceAccountName
-		podObj.Spec = corev1.PodSpec{
-			NodeName:           nodeName,
-			Volumes:            volumes,
-			Containers:         newContainers,
-			InitContainers:     newInitContainers,
-			RestartPolicy:      restartPolicy,
-			HostNetwork:        hostNetwork,
-			SecurityContext:    securityContext,
-			ServiceAccountName: serviceAccountName,
-		}
-
-		return obj, nil
 	}
 
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
@@ -599,7 +607,7 @@ func (c *Clientset) ConfigurePodLister(ctx context.Context, nodeName string, eve
 				options.FieldSelector = "spec.nodeName=" + nodeName
 			}
 		}),
-		informers.WithTransform(trim),
+		informers.WithTransform(trimPodObject),
 	)
 
 	podLister := informerFactory.Core().V1().Pods().Lister()
@@ -646,6 +654,63 @@ func (c *Clientset) GetPod(namespace, name string) (*corev1.Pod, error) {
 	}
 
 	return c.podLister.Pods(namespace).Get(name)
+}
+
+// GetPodWithFallback retrieves a Pod from the local informer cache and, on a NotFound cache miss
+// in node mode, falls back to a singleflight-coalesced API server GET to tolerate watch
+// propagation lag during scheduling bursts. Callers that only probe whether a Pod is still
+// active (such as metrics scraping) should use GetPod instead to avoid API calls for deleted Pods.
+func (c *Clientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, error) {
+	if c.podLister == nil {
+		return nil, errors.New("pod informer is not ready")
+	}
+
+	pod, err := c.podLister.Pods(namespace).Get(name)
+	if err == nil || !apierrors.IsNotFound(err) || c.runController || c.k8sClients == nil || namespace == "" || name == "" {
+		return pod, err
+	}
+
+	key := namespace + "/" + name
+	v, err, _ := c.podGetGroup.Do(key, func() (any, error) {
+		// Re-check the informer cache inside singleflight in case the watch already populated it.
+		if cachedPod, cacheErr := c.podLister.Pods(namespace).Get(name); cacheErr == nil {
+			return cachedPod, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), podGetFallbackTimeout)
+		defer cancel()
+
+		// Prefer the API server watch cache (ResourceVersion="0") to avoid etcd quorum reads.
+		fetchedPod, getErr := c.k8sClients.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{ResourceVersion: "0"})
+		if apierrors.IsNotFound(getErr) {
+			// If the watch cache is transiently behind, fall back once to a quorum read.
+			fetchedPod, getErr = c.k8sClients.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+		}
+		if getErr != nil {
+			return nil, getErr
+		}
+		if fetchedPod == nil {
+			return nil, fmt.Errorf("pod %s/%s returned nil from API server", namespace, name)
+		}
+
+		klog.V(4).Infof("GetPodWithFallback cache miss for %s/%s; fetched via API server fallback", namespace, name)
+
+		trimmed, trimErr := trimPodObject(fetchedPod)
+		if trimErr != nil {
+			return nil, fmt.Errorf("failed to trim pod %s/%s: %w", namespace, name, trimErr)
+		}
+
+		return trimmed, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedPod, ok := v.(*corev1.Pod)
+	if !ok || resolvedPod == nil {
+		return nil, fmt.Errorf("unexpected pod type %T for %s/%s", v, namespace, name)
+	}
+	return resolvedPod.DeepCopy(), nil
 }
 
 // GetMounterPod retrieves a mounter pod from the informer cache by namespace and name.
