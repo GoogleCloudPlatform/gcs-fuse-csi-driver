@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
@@ -619,11 +620,13 @@ func TestMountErrorFileCleanup(t *testing.T) {
 		t.Fatalf("failed to write error file: %v", err)
 	}
 
-	r, w, err := os.Pipe()
-	if err != nil {
+	// Use syscall.Pipe so the read FD has no *os.File owner with a GC finalizer,
+	// matching util.RecvMsg in production.
+	var pipeFDs [2]int
+	if err := syscall.Pipe(pipeFDs[:]); err != nil {
 		t.Fatalf("failed to create pipe: %v", err)
 	}
-	defer w.Close()
+	defer syscall.Close(pipeFDs[1])
 
 	mc := &MountConfig{
 		BucketName:     "test-bucket",
@@ -632,11 +635,14 @@ func TestMountErrorFileCleanup(t *testing.T) {
 		BufferDir:      filepath.Join(tempDir, "buffer"),
 		CacheDir:       filepath.Join(tempDir, "cache"),
 		ErrWriter:      NewErrorWriter(errFilePath),
-		FileDescriptor: int(r.Fd()),
+		FileDescriptor: pipeFDs[0],
 	}
 
 	mounter := New("true")
-	_ = mounter.Mount(context.Background(), mc)
+	if err := mounter.Mount(context.Background(), mc); err != nil {
+		syscall.Close(pipeFDs[0])
+		t.Fatalf("Mount failed: %v", err)
+	}
 	mounter.WaitGroup.Wait()
 
 	if _, err := os.Stat(errFilePath); !os.IsNotExist(err) {
