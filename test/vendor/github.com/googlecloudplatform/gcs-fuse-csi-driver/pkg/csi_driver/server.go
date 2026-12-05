@@ -69,6 +69,8 @@ func (s *nonBlockingGRPCServer) ForceStop() {
 }
 
 func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, ms mounter.MounterServer) {
+	defer s.wg.Done()
+
 	scheme, addr, err := util.ParseEndpoint(endpoint, true)
 	if err != nil {
 		klog.Fatalf("failed to parse endpoint %v", err)
