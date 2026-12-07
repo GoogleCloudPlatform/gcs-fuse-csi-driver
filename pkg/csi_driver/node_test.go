@@ -6603,7 +6603,7 @@ func TestNodePublishVolumeRateLimiterNotConsumedOnEarlyFailures(t *testing.T) {
 	const burst = 5
 	// Configure a burst of 5 with effectively zero refill during the test so any token
 	// leaked by early failures deterministically causes Round 3 to fail with codes.Aborted.
-	ns.limiter = *rate.NewLimiter(rate.Every(time.Hour), burst)
+	ns.limiter = rate.NewLimiter(rate.Every(time.Hour), burst)
 
 	baseDir := t.TempDir()
 	targetPaths := make([]string, burst+1)
