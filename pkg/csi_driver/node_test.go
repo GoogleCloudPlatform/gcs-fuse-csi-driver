@@ -36,6 +36,8 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/storage"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/metrics"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
+	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"golang.org/x/net/context"
@@ -6684,5 +6686,118 @@ func TestNodePublishVolumeRateLimiterNotConsumedOnEarlyFailures(t *testing.T) {
 	cancelExtra()
 	if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "rate limit") {
 		t.Fatalf("extra valid mount: got err %v, want Aborted due to rate limit", err)
+	}
+}
+
+type recordingProfileMounter struct {
+	*mount.FakeMounter
+	mountCalls, profileMountCalls int
+	gotProfile                    *profiles.ProfileConfig
+}
+
+func (m *recordingProfileMounter) Mount(source, target, fstype string, options []string) error {
+	m.mountCalls++
+	return m.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func (m *recordingProfileMounter) MountWithProfile(source, target, fstype string, options []string, profile *profiles.ProfileConfig) error {
+	m.profileMountCalls++
+	m.gotProfile = profile
+	return m.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func TestNodePublishVolumeProfilesV2CacheSplit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		enableProfilesV2  bool
+		profileSC         bool
+		zonalBucket       bool
+		mountOptions      string
+		wantProfileMount  bool
+		wantLSSDEnabled   bool
+		wantOverrideBytes int64
+	}{
+		{name: "V2 GPU LSSD regional bucket - should call MountWithProfile", enableProfilesV2: true, profileSC: true, wantProfileMount: true, wantLSSDEnabled: true},
+		{name: "V2 GPU LSSD zonal bucket - should call Mount", enableProfilesV2: true, profileSC: true, zonalBucket: true},
+		{name: "V2 GPU LSSD with zero file-cache override - should call Mount", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0"},
+		{name: "V2 GPU LSSD with finite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:50", wantProfileMount: true, wantOverrideBytes: 50 * 1024 * 1024},
+		{name: "V2 GPU LSSD with infinite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:-1", wantProfileMount: true, wantOverrideBytes: -1},
+		{name: "V1 GPU LSSD - should call Mount without splitting", enableProfilesV2: false, profileSC: true},
+		{name: "V2 non-profile PV - should call Mount", enableProfilesV2: true, profileSC: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testTargetPath, cleanup := setupTestTargetPath(t)
+			defer cleanup()
+
+			fakeClient := clientset.NewFakeClientset()
+			fakeClient.CreateNode(clientset.FakeNodeConfig{
+				Annotations: map[string]string{clientset.GkeAppliedNodeLabelsAnnotationKey: "cloud.google.com/gke-ephemeral-storage-local-ssd=true"},
+				Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("100Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("200Mi"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+				}},
+			})
+			fakeClient.CreatePod(clientset.FakePodConfig{Name: "test-pod", Namespace: "test-ns"})
+			scName := "standard-gcsfuse"
+			if tc.profileSC {
+				scName = "gcsfusecsi-training"
+				fakeClient.CreateSC(clientset.FakeSCConfig{
+					Name: scName, Labels: map[string]string{"gke-gcsfuse/profile": util.TrueStr},
+					Parameters: map[string]string{VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr, "fuseFileCacheMediumPriority": "gpu:lssd"},
+				})
+			} else {
+				fakeClient.CreateSC(clientset.FakeSCConfig{Name: scName})
+			}
+			fakeClient.CreatePV(clientset.FakePVConfig{
+				Name: "node-publish", SCName: scName,
+				Annotations: map[string]string{putil.AnnotationStatus: "completed", putil.AnnotationNumObjects: "10", putil.AnnotationTotalSize: "104857600"},
+			})
+
+			recMounter := &recordingProfileMounter{FakeMounter: mount.NewFakeMounter([]mount.MountPoint{})}
+			driver := initTestDriverWithCustomNodeServer(t, recMounter.FakeMounter, fakeClient, false)
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled = true
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 = tc.enableProfilesV2
+
+			s, _ := driver.config.StorageServiceManager.SetupService(context.Background(), nil, "")
+			if _, err := s.CreateBucket(context.Background(), &storage.ServiceBucket{Name: testVolumeID, EnableZB: tc.zonalBucket}); err != nil {
+				t.Fatalf("CreateBucket() error = %v", err)
+			}
+
+			vc := map[string]string{VolumeContextKeyPodName: "test-pod", VolumeContextKeyPodNamespace: "test-ns"}
+			if !tc.profileSC {
+				vc[VolumeContextKeySkipCSIBucketAccessCheck] = util.TrueStr
+			}
+			if tc.mountOptions != "" {
+				vc[VolumeContextKeyMountOptions] = tc.mountOptions
+			}
+
+			ns := newNodeServer(driver, recMounter).(*nodeServer)
+			if _, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId: testVolumeID, TargetPath: testTargetPath, VolumeCapability: testVolumeCapability, VolumeContext: vc,
+			}); err != nil {
+				t.Fatalf("NodePublishVolume() error = %v", err)
+			}
+
+			wantProfileCalls, wantMountCalls := 0, 1
+			if tc.wantProfileMount {
+				wantProfileCalls, wantMountCalls = 1, 0
+			}
+			if recMounter.profileMountCalls != wantProfileCalls || recMounter.mountCalls != wantMountCalls {
+				t.Errorf("expected profileMountCalls=%d, mountCalls=%d, got profileMountCalls=%d, mountCalls=%d", wantProfileCalls, wantMountCalls, recMounter.profileMountCalls, recMounter.mountCalls)
+			}
+			if tc.wantProfileMount {
+				if got := recMounter.gotProfile.LSSDFileCacheEnabled(); got != tc.wantLSSDEnabled {
+					t.Errorf("gotProfile.LSSDFileCacheEnabled() = %v, want %v", got, tc.wantLSSDEnabled)
+				}
+				if got := recMounter.gotProfile.LSSDFileCacheOverrideBytes(); got != tc.wantOverrideBytes {
+					t.Errorf("gotProfile.LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+				}
+			}
+		})
 	}
 }
