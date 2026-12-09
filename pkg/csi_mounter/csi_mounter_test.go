@@ -259,7 +259,7 @@ func TestCreateSocketSymlinkBypassAndHappyPath(t *testing.T) {
 	})
 }
 
-func newTestV2LSSDProfile(t *testing.T, volName, ephemeralStorage string, userOpts ...string) (*profiles.ProfileConfig, []string) {
+func newTestV2Profile(t *testing.T, volName, locationType, ephemeralStorage string, userOpts ...string) (*profiles.ProfileConfig, []string) {
 	t.Helper()
 	fakeClient := clientset.NewFakeClientset()
 	fakeClient.CreateNode(clientset.FakeNodeConfig{
@@ -287,7 +287,7 @@ func newTestV2LSSDProfile(t *testing.T, volName, ephemeralStorage string, userOp
 	if err != nil {
 		t.Fatalf("BuildProfileConfig() error = %v", err)
 	}
-	cfg.SetBucketLocationType("region")
+	cfg.SetBucketLocationType(locationType)
 	opts, err := cfg.MergeRecommendedMountOptionsOnMissingKeys(userOpts)
 	if err != nil {
 		t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
@@ -303,8 +303,10 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 	t.Parallel()
 
 	type volSpec struct {
-		podID, name, sockName, overrideOpt, wantOpt string
-		lssd, closeBeforeDial, wantNoMediumFlag     bool
+		podID, name, sockName, locationType string
+		userOpts, wantOpts                  []string
+		nonProfile, closeBeforeDial         bool
+		wantNoMediumFlag                    bool
 	}
 
 	testCases := []struct {
@@ -312,57 +314,84 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 		concurrentDial bool
 		volumes        []volSpec
 	}{
-		{name: "single V2 LSSD volume - should keep full budget", volumes: []volSpec{{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:200"}}},
-		{name: "two V2 LSSD and one non-LSSD volume - should split only across LSSD volumes", volumes: []volSpec{
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
-			{name: "vol-non-lssd", wantOpt: "file-cache:max-size-mb:0"},
-			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		{name: "single V2 LSSD volume - should keep full stat and LSSD budgets", volumes: []volSpec{
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}},
 		}},
-		{name: "two finite overrides and one LSSD volume - should sum overrides then subtract", volumes: []volSpec{
-			{name: "vol-o1", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
-			{name: "vol-o2", overrideOpt: "file-cache:max-size-mb:40", wantOpt: "file-cache:max-size-mb:40"},
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:110"},
+		{name: "two V2 LSSD and one non-profile volume - should split only across profile volumes", volumes: []volSpec{
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:100"}},
+			{name: "vol-plain", nonProfile: true, wantOpts: []string{"file-cache:max-size-mb:0"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:100"}},
 		}},
-		{name: "same override volume registered twice - should not double-subtract override", volumes: []volSpec{
-			{name: "vol-o", sockName: "vol-o-a", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
-			{name: "vol-o", sockName: "vol-o-b", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:150"},
+		{name: "two regional LSSD and one zonal volume - should split stat cache 3 ways and LSSD 2 ways", volumes: []volSpec{
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:100"}},
+			{name: "vol-zonal", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:0"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:100"}},
 		}},
-		{name: "finite override and two LSSD volumes - should subtract override then split remainder", volumes: []volSpec{
-			{name: "vol-override", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:75"},
-			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:75"},
+		{name: "two finite LSSD overrides and one LSSD volume - should sum overrides then subtract", volumes: []volSpec{
+			{name: "vol-o1", userOpts: []string{"file-cache:max-size-mb:50"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:50"}},
+			{name: "vol-o2", userOpts: []string{"file-cache:max-size-mb:40"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:40"}},
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:110"}},
 		}},
-		{name: "finite override exceeding budget and LSSD volume - should keep override and disable file cache on the LSSD volume", volumes: []volSpec{
-			{name: "vol-override", overrideOpt: "file-cache:max-size-mb:250", wantOpt: "file-cache:max-size-mb:250"},
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true},
+		{name: "same override volume registered twice - should not double-subtract overrides", volumes: []volSpec{
+			{name: "vol-o", sockName: "vol-o-a", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:30", "file-cache:max-size-mb:50"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:30", "file-cache:max-size-mb:50"}},
+			{name: "vol-o", sockName: "vol-o-b", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:30", "file-cache:max-size-mb:50"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:30", "file-cache:max-size-mb:50"}},
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:70", "file-cache:max-size-mb:150"}},
 		}},
-		{name: "infinite override and two LSSD volumes - should keep infinite override and split LSSD volumes", volumes: []volSpec{
-			{name: "vol-inf", overrideOpt: "file-cache:max-size-mb:-1", wantOpt: "file-cache:max-size-mb:-1"},
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
-			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		{name: "finite LSSD override and two LSSD volumes - should subtract override then split remainder", volumes: []volSpec{
+			{name: "vol-override", userOpts: []string{"file-cache:max-size-mb:50"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:50"}},
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:75"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:75"}},
 		}},
-		{name: "three V2 LSSD volumes dialing sequentially - should all receive one-third budget", volumes: []volSpec{
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
-			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
-			{name: "vol-3", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+		{name: "finite LSSD override exceeding budget and LSSD volume - should keep override and disable file cache on the LSSD volume", volumes: []volSpec{
+			{name: "vol-override", userOpts: []string{"file-cache:max-size-mb:250"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:250"}},
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:0"}, wantNoMediumFlag: true},
 		}},
-		{name: "three V2 LSSD volumes dialing concurrently - should all receive one-third budget", concurrentDial: true, volumes: []volSpec{
-			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
-			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
-			{name: "vol-3", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+		{name: "infinite LSSD override and two LSSD volumes - should keep infinite override and split LSSD volumes", volumes: []volSpec{
+			{name: "vol-inf", userOpts: []string{"file-cache:max-size-mb:-1"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:-1"}},
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:100"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:100"}},
 		}},
-		{name: "two pods on same mounter - should keep LSSD counts and cleanup isolated", volumes: []volSpec{
-			{podID: "pod-a", name: "vol-a1", sockName: "a1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
-			{podID: "pod-b", name: "vol-b1", sockName: "b1", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
-			{podID: "pod-a", name: "vol-a2", sockName: "a2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		{name: "finite stat cache overrides and two stat cache volumes - should sum overrides then split remainder", volumes: []volSpec{
+			{name: "vol-o1", locationType: "zone", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:20"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:20"}},
+			{name: "vol-o2", locationType: "zone", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:10"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:10"}},
+			{name: "vol-1", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:35"}},
+			{name: "vol-2", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:35"}},
+		}},
+		{name: "zero and infinite stat cache overrides with two stat cache volumes - should ignore zero and split remaining", volumes: []volSpec{
+			{name: "vol-zero", locationType: "zone", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}},
+			{name: "vol-inf", locationType: "zone", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:-1"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:-1"}},
+			{name: "vol-1", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50"}},
+			{name: "vol-2", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50"}},
+		}},
+		{name: "finite stat cache override exceeding budget - should disable stat cache on sibling", volumes: []volSpec{
+			{name: "vol-big", locationType: "zone", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:120"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:120"}},
+			{name: "vol-1", locationType: "zone", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}},
+		}},
+		{name: "mixed cross-cache overrides - should subtract each override from its own budget only", volumes: []volSpec{
+			{name: "vol-stat-override", userOpts: []string{"metadata-cache:stat-cache-max-size-mb:40"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:40", "file-cache:max-size-mb:150"}},
+			{name: "vol-lssd-override", userOpts: []string{"file-cache:max-size-mb:50"}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:60", "file-cache:max-size-mb:50"}},
+		}},
+		{name: "three V2 volumes dialing sequentially - should all receive one-third budgets", volumes: []volSpec{
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+			{name: "vol-3", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+		}},
+		{name: "three V2 volumes dialing concurrently - should all receive one-third budgets", concurrentDial: true, volumes: []volSpec{
+			{name: "vol-1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+			{name: "vol-2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+			{name: "vol-3", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:67"}},
+		}},
+		{name: "two pods on same mounter - should keep counts and cleanup isolated", volumes: []volSpec{
+			{podID: "pod-a", name: "vol-a1", sockName: "a1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:100"}},
+			{podID: "pod-b", name: "vol-b1", sockName: "b1", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}},
+			{podID: "pod-a", name: "vol-a2", sockName: "a2", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:100"}},
 		}},
 		{name: "same volume registered twice - should deduplicate count and clean up when both exit", volumes: []volSpec{
-			{name: "vol-1", sockName: "vol-1-a", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
-			{name: "vol-1", sockName: "vol-1-b", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
+			{name: "vol-1", sockName: "vol-1-a", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}},
+			{name: "vol-1", sockName: "vol-1-b", wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}},
 		}},
 		{name: "listener closed before sidecar connects - should clean up podProfiles state", volumes: []volSpec{
-			{name: "vol-1", lssd: true, closeBeforeDial: true},
+			{name: "vol-1", closeBeforeDial: true},
 		}},
 	}
 
@@ -386,12 +415,15 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 
 			// Phase 1: simulate all NodePublishVolume calls registering before the sidecar starts.
 			for _, v := range tc.volumes {
-				podID, sockName := v.podID, v.sockName
+				podID, sockName, loc := v.podID, v.sockName, v.locationType
 				if podID == "" {
 					podID = "pod-uid-1"
 				}
 				if sockName == "" {
 					sockName = v.name
+				}
+				if loc == "" {
+					loc = "region"
 				}
 				sockPath := filepath.Join(sockDir, sockName+".sock")
 				l, err := net.Listen("unix", sockPath)
@@ -409,19 +441,17 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 				var prof *profiles.ProfileConfig
 				var sidecarOpts []string
 				var preMarshaled []byte
-				switch {
-				case v.lssd:
-					prof, sidecarOpts = newTestV2LSSDProfile(t, v.name, "200Mi")
-					m.addProfileVolume(podID, v.name, true, 0)
-				case v.overrideOpt != "":
-					prof, sidecarOpts = newTestV2LSSDProfile(t, v.name, "200Mi", v.overrideOpt)
-					m.addProfileVolume(podID, v.name, false, prof.LSSDFileCacheOverrideBytes())
-					preMarshaled, err = json.Marshal(sidecarmounter.MountConfig{BucketName: "bucket-" + v.name, Options: sidecarOpts})
-					if err != nil {
-						t.Fatalf("json.Marshal() error = %v", err)
-					}
-				default:
+				if v.nonProfile {
 					sidecarOpts = []string{"file-cache:max-size-mb:0"}
+				} else {
+					prof, sidecarOpts = newTestV2Profile(t, v.name, loc, "200Mi", v.userOpts...)
+					if prof.NeedsPodCacheTracking() {
+						m.addProfileVolume(podID, v.name, prof)
+					} else {
+						prof = nil
+					}
+				}
+				if !needsDeferredSplit(prof) {
 					preMarshaled, err = json.Marshal(sidecarmounter.MountConfig{BucketName: "bucket-" + v.name, Options: sidecarOpts})
 					if err != nil {
 						t.Fatalf("json.Marshal() error = %v", err)
@@ -464,8 +494,10 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 					t.Errorf("json.Unmarshal(%q) error = %v", rv.spec.name, err)
 					return
 				}
-				if !slices.Contains(mc.Options, rv.spec.wantOpt) {
-					t.Errorf("volume %s: expected option %q in %v", rv.spec.name, rv.spec.wantOpt, mc.Options)
+				for _, wantOpt := range rv.spec.wantOpts {
+					if !slices.Contains(mc.Options, wantOpt) {
+						t.Errorf("volume %s: expected option %q in %v", rv.spec.name, wantOpt, mc.Options)
+					}
 				}
 				if rv.spec.wantNoMediumFlag && slices.Contains(mc.Options, "file-cache-medium=lssd") {
 					t.Errorf("volume %s: expected file-cache-medium=lssd to be removed in %v", rv.spec.name, mc.Options)

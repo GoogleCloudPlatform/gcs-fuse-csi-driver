@@ -6710,20 +6710,25 @@ func TestNodePublishVolumeProfilesV2CacheSplit(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name              string
-		enableProfilesV2  bool
-		profileSC         bool
-		zonalBucket       bool
-		mountOptions      string
-		wantProfileMount  bool
-		wantLSSDEnabled   bool
-		wantOverrideBytes int64
+		name                  string
+		enableProfilesV2      bool
+		profileSC             bool
+		zonalBucket           bool
+		mountOptions          string
+		wantProfileMount      bool
+		wantStatCacheEnabled  bool
+		wantStatOverrideBytes int64
+		wantLSSDEnabled       bool
+		wantLSSDOverrideBytes int64
 	}{
-		{name: "V2 GPU LSSD regional bucket - should call MountWithProfile", enableProfilesV2: true, profileSC: true, wantProfileMount: true, wantLSSDEnabled: true},
-		{name: "V2 GPU LSSD zonal bucket - should call Mount", enableProfilesV2: true, profileSC: true, zonalBucket: true},
-		{name: "V2 GPU LSSD with zero file-cache override - should call Mount", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0"},
-		{name: "V2 GPU LSSD with finite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:50", wantProfileMount: true, wantOverrideBytes: 50 * 1024 * 1024},
-		{name: "V2 GPU LSSD with infinite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:-1", wantProfileMount: true, wantOverrideBytes: -1},
+		{name: "V2 GPU LSSD regional bucket - should call MountWithProfile", enableProfilesV2: true, profileSC: true, wantProfileMount: true, wantStatCacheEnabled: true, wantLSSDEnabled: true},
+		{name: "V2 GPU LSSD zonal bucket - should call MountWithProfile for stat cache", enableProfilesV2: true, profileSC: true, zonalBucket: true, wantProfileMount: true, wantStatCacheEnabled: true},
+		{name: "V2 GPU LSSD with zero file-cache override - should call MountWithProfile for stat cache", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0", wantProfileMount: true, wantStatCacheEnabled: true},
+		{name: "V2 GPU LSSD with both zero cache overrides - should call Mount", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0,metadata-cache:stat-cache-max-size-mb:0"},
+		{name: "V2 GPU LSSD with finite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:50", wantProfileMount: true, wantStatCacheEnabled: true, wantLSSDOverrideBytes: 50 * 1024 * 1024},
+		{name: "V2 GPU LSSD with infinite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:-1", wantProfileMount: true, wantStatCacheEnabled: true, wantLSSDOverrideBytes: -1},
+		{name: "V2 GPU LSSD with finite stat-cache override and zero file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0,metadata-cache:stat-cache-max-size-mb:40", wantProfileMount: true, wantStatOverrideBytes: 40 * 1024 * 1024},
+		{name: "V2 GPU LSSD with infinite stat-cache override and zero file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0,metadata-cache:stat-cache-max-size-mb:-1", wantProfileMount: true, wantStatOverrideBytes: -1},
 		{name: "V1 GPU LSSD - should call Mount without splitting", enableProfilesV2: false, profileSC: true},
 		{name: "V2 non-profile PV - should call Mount", enableProfilesV2: true, profileSC: false},
 	}
@@ -6791,11 +6796,17 @@ func TestNodePublishVolumeProfilesV2CacheSplit(t *testing.T) {
 				t.Errorf("expected profileMountCalls=%d, mountCalls=%d, got profileMountCalls=%d, mountCalls=%d", wantProfileCalls, wantMountCalls, recMounter.profileMountCalls, recMounter.mountCalls)
 			}
 			if tc.wantProfileMount {
+				if got := recMounter.gotProfile.StatCacheEnabled(); got != tc.wantStatCacheEnabled {
+					t.Errorf("gotProfile.StatCacheEnabled() = %v, want %v", got, tc.wantStatCacheEnabled)
+				}
+				if got := recMounter.gotProfile.StatCacheOverrideBytes(); got != tc.wantStatOverrideBytes {
+					t.Errorf("gotProfile.StatCacheOverrideBytes() = %d, want %d", got, tc.wantStatOverrideBytes)
+				}
 				if got := recMounter.gotProfile.LSSDFileCacheEnabled(); got != tc.wantLSSDEnabled {
 					t.Errorf("gotProfile.LSSDFileCacheEnabled() = %v, want %v", got, tc.wantLSSDEnabled)
 				}
-				if got := recMounter.gotProfile.LSSDFileCacheOverrideBytes(); got != tc.wantOverrideBytes {
-					t.Errorf("gotProfile.LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+				if got := recMounter.gotProfile.LSSDFileCacheOverrideBytes(); got != tc.wantLSSDOverrideBytes {
+					t.Errorf("gotProfile.LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantLSSDOverrideBytes)
 				}
 			}
 		})
