@@ -844,13 +844,14 @@ func recommendCacheConfigsV2(mountOptions []string, config *ProfileConfig) (*rec
 }
 
 func hasRAMFileCacheMedium(mountOptions []string) bool {
+	isRAM := false
 	for _, opt := range mountOptions {
 		key, val := getMountOptionKey(opt)
-		if strings.EqualFold(key, util.FileCacheMediumConst) && strings.EqualFold(val, util.MediumRAM) {
-			return true
+		if strings.EqualFold(key, util.FileCacheMediumConst) {
+			isRAM = strings.EqualFold(val, util.MediumRAM)
 		}
 	}
-	return false
+	return isRAM
 }
 
 // recommendFileCacheSizeAndMedium determines the optimal file cache size and medium.

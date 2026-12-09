@@ -3285,6 +3285,9 @@ func TestLSSDFileCacheEnabled(t *testing.T) {
 		{name: "V2 GPU LSSD with infinite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:-1"}, wantOverrideBytes: -1},
 		{name: "V2 GPU LSSD with RAM medium override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram"}},
 		{name: "V2 GPU LSSD with RAM medium and no size override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with RAM then LSSD medium (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram", "file-cache-medium=lssd"}, want: true},
+		{name: "V2 GPU LSSD with RAM then LSSD medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram", "file-cache-medium=lssd"}, wantOverrideBytes: 50 * mib},
+		{name: "V2 GPU LSSD with LSSD then RAM medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=lssd", "file-cache-medium=ram"}},
 		{name: "V2 GPU LSSD with custom cache volume override", setup: func() *ProfileConfig {
 			cfg := newTestLSSDProfileConfig(true, "region")
 			cfg.podDetails.labels = map[string]string{webhook.GcsfuseCacheCreatedByUserLabel: util.TrueStr}
