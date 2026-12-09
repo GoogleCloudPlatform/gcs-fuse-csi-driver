@@ -18,11 +18,17 @@ limitations under the License.
 package csimounter
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"golang.org/x/sys/unix"
@@ -246,4 +252,107 @@ func TestCreateSocketSymlinkBypassAndHappyPath(t *testing.T) {
 			t.Fatalf("expected S_IFSOCK at %q, got mode %#o", emptyDirSocket, st.Mode)
 		}
 	})
+}
+
+func TestMountWithContextCancelsHangingMount(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "mount.pid")
+	fakeMount := filepath.Join(tmpDir, "fake-mount.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > %q\nexec sleep 60\n", pidFile)
+	if err := os.WriteFile(fakeMount, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake mount script: %v", err)
+	}
+
+	origMountCmd := mountCommand
+	mountCommand = fakeMount
+	t.Cleanup(func() { mountCommand = origMountCmd })
+
+	m := &Mounter{}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := m.mountWithContext(ctx, "test-bucket", filepath.Join(tmpDir, "target"), "fuse", []string{"fd=3"}, []string{"--internal-only"})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected error when context times out, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected error wrapping context.DeadlineExceeded, got: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("mountWithContext took too long after timeout: %v", elapsed)
+	}
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected fake mount script to start and record PID: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("invalid PID %q: %v", string(pidBytes), err)
+	}
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Errorf("expected hanging mount process (pid %d) to be terminated, kill(0) returned: %v", pid, killErr)
+	}
+}
+
+func TestMountContextReleasesMutexOnTimeout(t *testing.T) {
+	fd, err := syscall.Open("/dev/fuse", syscall.O_RDWR, 0o644)
+	if err != nil {
+		t.Skipf("skipping /dev/fuse end-to-end test: %v", err)
+	}
+	_ = syscall.Close(fd)
+
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "mount.pid")
+	fakeMount := filepath.Join(tmpDir, "fake-mount.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > %q\nexec sleep 60\n", pidFile)
+	if err := os.WriteFile(fakeMount, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake mount script: %v", err)
+	}
+
+	origMountCmd := mountCommand
+	mountCommand = fakeMount
+	t.Cleanup(func() { mountCommand = origMountCmd })
+
+	m := &Mounter{fuseSocketDir: tmpDir}
+	target := filepath.Join(tmpDir, "var/lib/kubelet/pods/test-pod/volumes/kubernetes.io~csi/test-vol/mount")
+	fdsBefore, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	err = m.MountContext(ctx, "test-bucket", target, "fuse", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	}
+
+	fdsAfter, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd after timeout: %v", err)
+	}
+	if len(fdsAfter) != len(fdsBefore) {
+		t.Errorf("expected /dev/fuse fd to be closed on timeout: open fds before=%d after=%d", len(fdsBefore), len(fdsAfter))
+	}
+
+	if !m.mux.TryLock() {
+		t.Fatal("expected m.mux to be released after MountContext timeout")
+	}
+	m.mux.Unlock()
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected fake mount script to record PID: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("invalid PID %q: %v", string(pidBytes), err)
+	}
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Errorf("expected hanging mount process (pid %d) to be terminated, kill(0) returned: %v", pid, killErr)
+	}
 }

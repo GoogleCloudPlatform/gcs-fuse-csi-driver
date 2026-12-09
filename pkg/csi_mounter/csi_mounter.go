@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -38,15 +39,23 @@ import (
 )
 
 const (
-	socketName = "socket"
+	socketName          = "socket"
+	errNoChildProcesses = "wait: no child processes"
 )
 
-// Package-level syscall seams allowing unit tests to exercise createSocket
-// without CAP_CHOWN while keeping production calls bound directly to unix.*.
+// Package-level seams allowing unit tests to exercise createSocket and
+// context-aware mount execution without root/CAP_CHOWN.
 var (
 	fchownFunc   = unix.Fchown
 	fchownatFunc = unix.Fchownat
+	mountCommand = "mount"
 )
+
+// contextMounter matches the optional ContextMounter interface proposed for
+// k8s.io/mount-utils so this driver can delegate directly once upgraded.
+type contextMounter interface {
+	MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error
+}
 
 // Mounter provides the Cloud Storage FUSE CSI implementation of mount.Interface
 // for the linux platform.
@@ -73,8 +82,18 @@ func New(mounterPath, fuseSocketDir string) (mount.Interface, error) {
 }
 
 func (m *Mounter) Mount(source string, target string, fstype string, options []string) error {
+	return m.MountContext(context.Background(), source, target, fstype, options)
+}
+
+// MountContext is like Mount but honors ctx cancellation/deadline so a hanging
+// mount command is terminated with SIGKILL and does not leak m.mux or volume locks.
+func (m *Mounter) MountContext(ctx context.Context, source string, target string, fstype string, options []string) error {
 	m.mux.Lock()
 	defer m.mux.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	csiMountOptions, sidecarMountOptions, sysfsBDI, fuseMaxPagesLimit, err := util.PrepareSidecarMountOptions(options)
 	if err != nil {
@@ -104,7 +123,7 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 
 	mountFn := func() error {
 		klog.V(4).Infof("%v mounting the fuse filesystem", logPrefix)
-		return m.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, csiMountOptions, nil, []string{"--internal-only"})
+		return m.mountWithContext(ctx, source, target, fstype, csiMountOptions, []string{"--internal-only"})
 	}
 	// TODO(mohitkyadav): Remove this check when kernel reader is enabled by default for Regional Buckets.
 	isKernelReaderEnabled := util.CheckForKernelReader(options)
@@ -115,6 +134,7 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		err = mountFn()
 	}
 	if err != nil {
+		_ = syscall.Close(fd)
 		klog.Errorf("MountSensitiveWithoutSystemdWithMountFlags failed with error %v", err)
 		return fmt.Errorf("failed to mount the fuse filesystem: %w", err)
 	}
@@ -149,6 +169,37 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 	// Asynchronously waiting for the sidecar container to connect to the listener
 	go startAcceptConn(listener, logPrefix, msg, fd, cancel)
 
+	return nil
+}
+
+func (m *Mounter) mountWithContext(ctx context.Context, source, target, fstype string, options, mountFlags []string) error {
+	if cm, ok := m.MounterForceUnmounter.(contextMounter); ok {
+		return cm.MountSensitiveWithoutSystemdWithMountFlagsContext(ctx, source, target, fstype, options, nil, mountFlags)
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return m.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, options, nil, mountFlags)
+	}
+
+	mountArgs, mountArgsLogStr := mount.MakeMountArgsSensitiveWithMountFlags(source, target, fstype, options, nil, mountFlags)
+	klog.V(4).Infof("Mounting cmd (%s) with arguments (%s)", mountCommand, mountArgsLogStr)
+	cmd := exec.CommandContext(ctx, mountCommand, mountArgs...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			klog.Errorf("Mount failed: %v (%v)\nMounting command: %s\nMounting arguments: %s\nOutput: %s\n", err, ctxErr, mountCommand, mountArgsLogStr, string(output))
+			return fmt.Errorf("mount failed: %w (%v)\nMounting command: %s\nMounting arguments: %s\nOutput: %s",
+				ctxErr, err, mountCommand, mountArgsLogStr, string(output))
+		}
+		if err.Error() == errNoChildProcesses && cmd.ProcessState != nil {
+			if cmd.ProcessState.Success() {
+				return nil
+			}
+			err = &exec.ExitError{ProcessState: cmd.ProcessState}
+		}
+		klog.Errorf("Mount failed: %v\nMounting command: %s\nMounting arguments: %s\nOutput: %s\n", err, mountCommand, mountArgsLogStr, string(output))
+		return fmt.Errorf("mount failed: %v\nMounting command: %s\nMounting arguments: %s\nOutput: %s",
+			err, mountCommand, mountArgsLogStr, string(output))
+	}
 	return nil
 }
 

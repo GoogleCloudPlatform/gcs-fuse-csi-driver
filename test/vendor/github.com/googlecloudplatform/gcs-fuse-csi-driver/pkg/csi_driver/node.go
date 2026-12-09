@@ -18,6 +18,7 @@ limitations under the License.
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -649,8 +650,22 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 
 	// Start to mount
-	if err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions); err != nil {
-		return nil, status.Errorf(symlinkOrInternalCode(err), "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
+	if cm, ok := s.mounter.(interface {
+		MountContext(context.Context, string, string, string, []string) error
+	}); ok {
+		err = cm.MountContext(ctx, args.bucketName, targetPath, FuseMountType, args.fuseMountOptions)
+	} else {
+		err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions)
+	}
+	if err != nil {
+		code := symlinkOrInternalCode(err)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			code = codes.DeadlineExceeded
+		case errors.Is(err, context.Canceled):
+			code = codes.Canceled
+		}
+		return nil, status.Errorf(code, "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
 	}
 
 	// Enable default NIC GRO/LRO offloads on TPU v6e nodes after a successful mount.
