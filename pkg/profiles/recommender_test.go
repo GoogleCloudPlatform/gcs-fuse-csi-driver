@@ -19,8 +19,12 @@ package profiles
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"reflect"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -33,6 +37,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -3171,22 +3176,30 @@ func TestMarshalRecommendationLog(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		useV2       bool
-		wantPresent []string
-		wantAbsent  []string
+		name            string
+		useV2           bool
+		lssdVolumeCount *int
+		wantPresent     []string
+		wantAbsent      []string
 	}{
 		{
 			name:        "V1 keeps bucket scan fields and omits profileVolumeCount",
 			useV2:       false,
 			wantPresent: append([]string{"bucketLocationType"}, v1ScanKeys...),
-			wantAbsent:  []string{"profileVolumeCount"},
+			wantAbsent:  []string{"profileVolumeCount", "lssdVolumeCount"},
 		},
 		{
 			name:        "V2 omits bucket scan fields and includes profileVolumeCount",
 			useV2:       true,
 			wantPresent: []string{"bucketLocationType", "profileVolumeCount"},
-			wantAbsent:  v1ScanKeys,
+			wantAbsent:  append([]string{"lssdVolumeCount"}, v1ScanKeys...),
+		},
+		{
+			name:            "V2 LSSD includes lssdVolumeCount",
+			useV2:           true,
+			lssdVolumeCount: ptr.To(2),
+			wantPresent:     []string{"bucketLocationType", "profileVolumeCount", "lssdVolumeCount"},
+			wantAbsent:      v1ScanKeys,
 		},
 	}
 
@@ -3204,6 +3217,7 @@ func TestMarshalRecommendationLog(t *testing.T) {
 					name:               "test-pod",
 					namespace:          "test-ns",
 					profileVolumeCount: 2,
+					lssdVolumeCount:    tc.lssdVolumeCount,
 					containerLimits:    &parsedResourceList{},
 				},
 			}
@@ -3229,6 +3243,218 @@ func TestMarshalRecommendationLog(t *testing.T) {
 				if _, exists := signals[key]; exists {
 					t.Errorf("inputSignals unexpectedly contains key %q in %s", key, raw)
 				}
+			}
+		})
+	}
+}
+
+func newTestLSSDProfileConfig(useV2 bool, locationType string) *ProfileConfig {
+	return &ProfileConfig{
+		useProfilesV2: useV2,
+		pvDetails:     &pvDetails{name: "test-pv", locationType: locationType, numObjects: 10, totalSizeBytes: 100 * mib},
+		scDetails: &scDetails{
+			fuseMemoryAllocatableFactor: 1.0, fuseEphemeralStorageAllocatableFactor: 1.0,
+			fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumLSSD}},
+		},
+		nodeDetails: &nodeDetails{
+			name: "test-gpu-lssd-node", nodeType: nodeTypeGPU,
+			nodeAllocatables:                      &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
+			hasLocalSSDEphemeralStorageAnnotation: true,
+		},
+		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", profileVolumeCount: 1, containerLimits: &parsedResourceList{}},
+	}
+}
+
+func TestLSSDFileCacheEnabled(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		setup             func() *ProfileConfig
+		mountOpts         []string
+		want              bool
+		wantOverrideBytes int64
+	}{
+		{name: "nil config", setup: func() *ProfileConfig { return nil }},
+		{name: "V1 GPU LSSD", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }},
+		{name: "V1 GPU LSSD with finite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 GPU LSSD regional bucket", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, want: true},
+		{name: "V2 GPU LSSD zonal bucket", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }},
+		{name: "V2 GPU LSSD with zero override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:0"}},
+		{name: "V2 GPU LSSD with finite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50"}, wantOverrideBytes: 50 * mib},
+		{name: "V2 GPU LSSD with infinite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:-1"}, wantOverrideBytes: -1},
+		{name: "V2 GPU LSSD with RAM medium override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with RAM medium and no size override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with RAM then LSSD medium (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram", "file-cache-medium=lssd"}, want: true},
+		{name: "V2 GPU LSSD with RAM then LSSD medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram", "file-cache-medium=lssd"}, wantOverrideBytes: 50 * mib},
+		{name: "V2 GPU LSSD with LSSD then RAM medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=lssd", "file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with custom cache volume override", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.podDetails.labels = map[string]string{webhook.GcsfuseCacheCreatedByUserLabel: util.TrueStr}
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 CPU node without LSSD", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.nodeDetails.nodeType = nodeTypeGeneralPurpose
+			cfg.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 LSSD cleared when re-evaluated with override", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			_, _ = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}, wantOverrideBytes: 50 * mib},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.setup()
+			if cfg != nil {
+				if _, err := cfg.MergeRecommendedMountOptionsOnMissingKeys(tc.mountOpts); err != nil {
+					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+				}
+			}
+			if got := cfg.LSSDFileCacheEnabled(); got != tc.want {
+				t.Errorf("LSSDFileCacheEnabled() = %v, want %v", got, tc.want)
+			}
+			if got := cfg.LSSDFileCacheOverrideBytes(); got != tc.wantOverrideBytes {
+				t.Errorf("LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+			}
+		})
+	}
+}
+
+// captureStdout redirects os.Stdout, so callers must not use t.Parallel().
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = origStdout }()
+
+	fn()
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatalf("io.ReadAll() error = %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestSplitCacheBudgets(t *testing.T) {
+	testCases := []struct {
+		name             string
+		setup            func() *ProfileConfig
+		overrideOpts     []string
+		usage            PodCacheUsage
+		checkIdempotent  bool
+		wantDeferred     bool
+		wantOpt          string
+		wantNoMediumFlag bool
+		wantOptsExact    []string
+		wantLogCount     int
+		wantLogBytes     int64
+		wantLogMsg       string
+	}{
+		{name: "single LSSD volume - should keep full budget and log on split", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
+		{name: "two LSSD volumes - should halve budget idempotently without mutating input", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, checkIdempotent: true, wantDeferred: true, wantOpt: "file-cache:max-size-mb:100", wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
+		{name: "three LSSD volumes - should round MiB up", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 3}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:67", wantLogCount: 3, wantLogBytes: 69905066, wantLogMsg: "FileCache: 67MiB (lssd)"},
+		{name: "single LSSD volume with finite override - should subtract reserved bytes", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
+		{name: "two LSSD volumes with finite override - should subtract then split remainder", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:75", wantLogCount: 2, wantLogBytes: 75 * mib, wantLogMsg: "FileCache: 75MiB (lssd)"},
+		{name: "finite overrides equal to budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 200 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "finite overrides exceeding budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 250 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "remainder smaller than volume count - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 200*mib - 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 2, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "infinite override with finite override - should warn and split remaining budget", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib, HasInfiniteLSSDOverride: true}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
+		{name: "non-positive count - should clamp to 1", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 0}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
+		{name: "missing file-cache option - should leave options unchanged and log", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, overrideOpts: []string{"implicit-dirs"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantDeferred: true, wantOptsExact: []string{"implicit-dirs"}, wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
+		{name: "V2 zonal bucket - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:0"},
+		{name: "V1 LSSD - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:100"},
+		{name: "nil config - should be a no-op", setup: func() *ProfileConfig { return nil }, overrideOpts: []string{"file-cache:max-size-mb:200"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOptsExact: []string{"file-cache:max-size-mb:200"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.setup()
+			var mountOpts []string
+			if cfg != nil {
+				var err error
+				mergeLog := captureStdout(t, func() {
+					mountOpts, err = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+				})
+				if err != nil {
+					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+				}
+				if tc.wantDeferred && mergeLog != "" {
+					t.Errorf("expected deferred log, got %s", mergeLog)
+				}
+				if !tc.wantDeferred && mergeLog == "" {
+					t.Errorf("expected immediate log, got empty stdout")
+				}
+			}
+			if tc.overrideOpts != nil {
+				mountOpts = tc.overrideOpts
+			}
+
+			origCopy := slices.Clone(mountOpts)
+			var got []string
+			splitLog := captureStdout(t, func() {
+				got = cfg.SplitCacheBudgets(mountOpts, tc.usage)
+			})
+			if tc.checkIdempotent {
+				var got2 []string
+				splitLog2 := captureStdout(t, func() {
+					got2 = cfg.SplitCacheBudgets(mountOpts, tc.usage)
+				})
+				if diff := cmp.Diff(got, got2); diff != "" {
+					t.Errorf("repeated SplitCacheBudgets() diff (-first +second):\n%s", diff)
+				}
+				if splitLog != splitLog2 {
+					t.Errorf("repeated SplitCacheBudgets() log mismatch:\nfirst:  %s\nsecond: %s", splitLog, splitLog2)
+				}
+			}
+
+			if diff := cmp.Diff(origCopy, mountOpts); diff != "" {
+				t.Errorf("SplitCacheBudgets mutated caller mountOptions (-orig +after):\n%s", diff)
+			}
+			if tc.wantOptsExact != nil {
+				if diff := cmp.Diff(tc.wantOptsExact, got); diff != "" {
+					t.Errorf("SplitCacheBudgets() diff (-want +got):\n%s", diff)
+				}
+			}
+			if tc.wantOpt != "" && !slices.Contains(got, tc.wantOpt) {
+				t.Errorf("expected option %q in %v", tc.wantOpt, got)
+			}
+			if tc.wantNoMediumFlag && slices.Contains(got, "file-cache-medium=lssd") {
+				t.Errorf("expected file-cache-medium=lssd to be removed in %v", got)
+			}
+
+			if tc.wantLogCount == 0 {
+				if splitLog != "" {
+					t.Errorf("expected no log from SplitCacheBudgets, got %s", splitLog)
+				}
+				return
+			}
+
+			var entry GCSFuseCSIRecommendationLog
+			if err := json.Unmarshal([]byte(splitLog), &entry); err != nil {
+				t.Fatalf("json.Unmarshal(splitLog) error = %v, raw = %q", err, splitLog)
+			}
+			if entry.InputSignals.LSSDVolumeCount == nil || *entry.InputSignals.LSSDVolumeCount != tc.wantLogCount {
+				t.Errorf("expected lssdVolumeCount %d, got %v", tc.wantLogCount, entry.InputSignals.LSSDVolumeCount)
+			}
+			if entry.InputSignals.FuseBudgetEphemeralStorageBytes != tc.wantLogBytes || entry.Decision.FileCacheBytes != tc.wantLogBytes {
+				t.Errorf("expected ephemeral budget and fileCacheBytes %d, got budget=%d cache=%d", tc.wantLogBytes, entry.InputSignals.FuseBudgetEphemeralStorageBytes, entry.Decision.FileCacheBytes)
+			}
+			if tc.wantNoMediumFlag && entry.Decision.FileCacheMedium != "" {
+				t.Errorf("expected empty fileCacheMedium when disabled, got %q", entry.Decision.FileCacheMedium)
+			}
+			if !strings.Contains(entry.Message, tc.wantLogMsg) {
+				t.Errorf("expected log message to contain %q, got %q", tc.wantLogMsg, entry.Message)
 			}
 		})
 	}

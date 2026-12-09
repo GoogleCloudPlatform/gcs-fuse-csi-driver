@@ -18,14 +18,25 @@ limitations under the License.
 package csimounter
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
 	"testing"
 
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
+	sidecarmounter "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/sidecar_mounter"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func TestCleanupSocketSymlinkBypass(t *testing.T) {
@@ -246,4 +257,245 @@ func TestCreateSocketSymlinkBypassAndHappyPath(t *testing.T) {
 			t.Fatalf("expected S_IFSOCK at %q, got mode %#o", emptyDirSocket, st.Mode)
 		}
 	})
+}
+
+func newTestV2LSSDProfile(t *testing.T, volName, ephemeralStorage string, userOpts ...string) (*profiles.ProfileConfig, []string) {
+	t.Helper()
+	fakeClient := clientset.NewFakeClientset()
+	fakeClient.CreateNode(clientset.FakeNodeConfig{
+		Annotations: map[string]string{clientset.GkeAppliedNodeLabelsAnnotationKey: "cloud.google.com/gke-ephemeral-storage-local-ssd=true"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("100Mi"), corev1.ResourceEphemeralStorage: resource.MustParse(ephemeralStorage),
+			corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+		}},
+	})
+	fakeClient.CreatePod(clientset.FakePodConfig{Name: "test-pod", Namespace: "test-ns"})
+	fakeClient.CreatePV(clientset.FakePVConfig{Name: volName, SCName: "gcsfusecsi-training"})
+	fakeClient.CreateSC(clientset.FakeSCConfig{
+		Name: "gcsfusecsi-training", Labels: map[string]string{"gke-gcsfuse/profile": util.TrueStr},
+		Parameters: map[string]string{"fuseFileCacheMediumPriority": "gpu:lssd", "fuseEphemeralStorageAllocatableFactor": "1.0", "fuseMemoryAllocatableFactor": "1.0"},
+	})
+	pod, err := fakeClient.GetPod("test-ns", "test-pod")
+	if err != nil {
+		t.Fatalf("GetPod() error = %v", err)
+	}
+	cfg, err := profiles.BuildProfileConfig(&profiles.BuildProfileConfigParams{
+		VolumeName: volName, ContainerName: webhook.GcsFuseSidecarName,
+		TargetPath: filepath.Join("/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi", volName, "mount"),
+		Clientset:  fakeClient, NodeName: "test-gpu-node", Pod: pod, EnableProfilesV2: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildProfileConfig() error = %v", err)
+	}
+	cfg.SetBucketLocationType("region")
+	opts, err := cfg.MergeRecommendedMountOptionsOnMissingKeys(userOpts)
+	if err != nil {
+		t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+	}
+	_, sidecarOpts, _, _, err := util.PrepareSidecarMountOptions(opts)
+	if err != nil {
+		t.Fatalf("PrepareSidecarMountOptions() error = %v", err)
+	}
+	return cfg, sidecarOpts
+}
+
+func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
+	t.Parallel()
+
+	type volSpec struct {
+		podID, name, sockName, overrideOpt, wantOpt string
+		lssd, closeBeforeDial, wantNoMediumFlag     bool
+	}
+
+	testCases := []struct {
+		name           string
+		concurrentDial bool
+		volumes        []volSpec
+	}{
+		{name: "single V2 LSSD volume - should keep full budget", volumes: []volSpec{{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:200"}}},
+		{name: "two V2 LSSD and one non-LSSD volume - should split only across LSSD volumes", volumes: []volSpec{
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+			{name: "vol-non-lssd", wantOpt: "file-cache:max-size-mb:0"},
+			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		}},
+		{name: "two finite overrides and one LSSD volume - should sum overrides then subtract", volumes: []volSpec{
+			{name: "vol-o1", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
+			{name: "vol-o2", overrideOpt: "file-cache:max-size-mb:40", wantOpt: "file-cache:max-size-mb:40"},
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:110"},
+		}},
+		{name: "same override volume registered twice - should not double-subtract override", volumes: []volSpec{
+			{name: "vol-o", sockName: "vol-o-a", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
+			{name: "vol-o", sockName: "vol-o-b", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:150"},
+		}},
+		{name: "finite override and two LSSD volumes - should subtract override then split remainder", volumes: []volSpec{
+			{name: "vol-override", overrideOpt: "file-cache:max-size-mb:50", wantOpt: "file-cache:max-size-mb:50"},
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:75"},
+			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:75"},
+		}},
+		{name: "finite override exceeding budget and LSSD volume - should keep override and disable file cache on the LSSD volume", volumes: []volSpec{
+			{name: "vol-override", overrideOpt: "file-cache:max-size-mb:250", wantOpt: "file-cache:max-size-mb:250"},
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true},
+		}},
+		{name: "infinite override and two LSSD volumes - should keep infinite override and split LSSD volumes", volumes: []volSpec{
+			{name: "vol-inf", overrideOpt: "file-cache:max-size-mb:-1", wantOpt: "file-cache:max-size-mb:-1"},
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		}},
+		{name: "three V2 LSSD volumes dialing sequentially - should all receive one-third budget", volumes: []volSpec{
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+			{name: "vol-3", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+		}},
+		{name: "three V2 LSSD volumes dialing concurrently - should all receive one-third budget", concurrentDial: true, volumes: []volSpec{
+			{name: "vol-1", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+			{name: "vol-2", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+			{name: "vol-3", lssd: true, wantOpt: "file-cache:max-size-mb:67"},
+		}},
+		{name: "two pods on same mounter - should keep LSSD counts and cleanup isolated", volumes: []volSpec{
+			{podID: "pod-a", name: "vol-a1", sockName: "a1", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+			{podID: "pod-b", name: "vol-b1", sockName: "b1", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
+			{podID: "pod-a", name: "vol-a2", sockName: "a2", lssd: true, wantOpt: "file-cache:max-size-mb:100"},
+		}},
+		{name: "same volume registered twice - should deduplicate count and clean up when both exit", volumes: []volSpec{
+			{name: "vol-1", sockName: "vol-1-a", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
+			{name: "vol-1", sockName: "vol-1-b", lssd: true, wantOpt: "file-cache:max-size-mb:200"},
+		}},
+		{name: "listener closed before sidecar connects - should clean up podProfiles state", volumes: []volSpec{
+			{name: "vol-1", lssd: true, closeBeforeDial: true},
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sockDir, err := os.MkdirTemp("/tmp", "s-")
+			if err != nil {
+				t.Fatalf("MkdirTemp() error = %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+			m := &Mounter{}
+			type runningVol struct {
+				spec     volSpec
+				sockPath string
+				listener net.Listener
+				done     chan struct{}
+			}
+			var running []runningVol
+
+			// Phase 1: simulate all NodePublishVolume calls registering before the sidecar starts.
+			for _, v := range tc.volumes {
+				podID, sockName := v.podID, v.sockName
+				if podID == "" {
+					podID = "pod-uid-1"
+				}
+				if sockName == "" {
+					sockName = v.name
+				}
+				sockPath := filepath.Join(sockDir, sockName+".sock")
+				l, err := net.Listen("unix", sockPath)
+				if err != nil {
+					t.Fatalf("net.Listen(%q) error = %v", sockPath, err)
+				}
+				t.Cleanup(func() { _ = l.Close() })
+
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatalf("os.Pipe() error = %v", err)
+				}
+				t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+
+				var prof *profiles.ProfileConfig
+				var sidecarOpts []string
+				var preMarshaled []byte
+				switch {
+				case v.lssd:
+					prof, sidecarOpts = newTestV2LSSDProfile(t, v.name, "200Mi")
+					m.addProfileVolume(podID, v.name, true, 0)
+				case v.overrideOpt != "":
+					prof, sidecarOpts = newTestV2LSSDProfile(t, v.name, "200Mi", v.overrideOpt)
+					m.addProfileVolume(podID, v.name, false, prof.LSSDFileCacheOverrideBytes())
+					preMarshaled, err = json.Marshal(sidecarmounter.MountConfig{BucketName: "bucket-" + v.name, Options: sidecarOpts})
+					if err != nil {
+						t.Fatalf("json.Marshal() error = %v", err)
+					}
+				default:
+					sidecarOpts = []string{"file-cache:max-size-mb:0"}
+					preMarshaled, err = json.Marshal(sidecarmounter.MountConfig{BucketName: "bucket-" + v.name, Options: sidecarOpts})
+					if err != nil {
+						t.Fatalf("json.Marshal() error = %v", err)
+					}
+				}
+
+				_, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func(l net.Listener, v volSpec, podID string, opts []string, prof *profiles.ProfileConfig, msg []byte, fd int, cancel context.CancelFunc, done chan struct{}) {
+					defer close(done)
+					defer l.Close()
+					m.startAcceptConn(l, "[test]", "bucket-"+v.name, podID, opts, prof, msg, fd, cancel)
+				}(l, v, podID, sidecarOpts, prof, preMarshaled, int(pr.Fd()), cancel, done)
+
+				running = append(running, runningVol{spec: v, sockPath: sockPath, listener: l, done: done})
+			}
+
+			dialAndCheck := func(rv runningVol) {
+				if rv.spec.closeBeforeDial {
+					_ = rv.listener.Close()
+					<-rv.done
+					return
+				}
+				conn, err := net.Dial("unix", rv.sockPath)
+				if err != nil {
+					t.Errorf("net.Dial(%q) error = %v", rv.sockPath, err)
+					return
+				}
+				recvFD, rawMsg, err := util.RecvMsg(conn)
+				_ = conn.Close()
+				if err != nil {
+					t.Errorf("RecvMsg(%q) error = %v", rv.spec.name, err)
+					return
+				}
+				if recvFD >= 0 {
+					_ = syscall.Close(recvFD)
+				}
+				var mc sidecarmounter.MountConfig
+				if err := json.Unmarshal(rawMsg, &mc); err != nil {
+					t.Errorf("json.Unmarshal(%q) error = %v", rv.spec.name, err)
+					return
+				}
+				if !slices.Contains(mc.Options, rv.spec.wantOpt) {
+					t.Errorf("volume %s: expected option %q in %v", rv.spec.name, rv.spec.wantOpt, mc.Options)
+				}
+				if rv.spec.wantNoMediumFlag && slices.Contains(mc.Options, "file-cache-medium=lssd") {
+					t.Errorf("volume %s: expected file-cache-medium=lssd to be removed in %v", rv.spec.name, mc.Options)
+				}
+				<-rv.done
+			}
+
+			// Phase 2: simulate the sidecar connecting to each volume.
+			if tc.concurrentDial {
+				var wg sync.WaitGroup
+				for _, rv := range running {
+					wg.Add(1)
+					go func(rv runningVol) {
+						defer wg.Done()
+						dialAndCheck(rv)
+					}(rv)
+				}
+				wg.Wait()
+			} else {
+				for _, rv := range running {
+					dialAndCheck(rv)
+				}
+			}
+
+			m.profileMu.Lock()
+			remaining := len(m.podProfiles)
+			m.profileMu.Unlock()
+			if remaining != 0 {
+				t.Errorf("expected podProfiles map to be empty after listeners exit, got %d entries", remaining)
+			}
+		})
+	}
 }

@@ -110,6 +110,11 @@ var (
 	}
 )
 
+// profileMounter is implemented by csi_mounter.Mounter so NodePublishVolume can pass profile info for per-Pod cache splitting.
+type profileMounter interface {
+	MountWithProfile(source, target, fstype string, options []string, profile *profiles.ProfileConfig) error
+}
+
 // nodeServer handles mounting and unmounting of GCS FUSE volumes on a node.
 type nodeServer struct {
 	csi.UnimplementedNodeServer
@@ -396,6 +401,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 
 	// Recommend VolumeAttributes if the gcsfuse profiles feature is enabled.
 	profilesEnabled := s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled
+	profilesV2Enabled := profilesEnabled && s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2
 	var profile *profiles.ProfileConfig
 	if profilesEnabled {
 		klog.V(4).Infof("NodePublishVolume gcsfuse profiles feature is enabled for pod %s/%s", pod.Namespace, pod.Name)
@@ -407,7 +413,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 			NodeName:            s.driver.config.NodeID,
 			IsInitContainer:     isInitContainer,
 			Pod:                 pod,
-			EnableProfilesV2:    s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2,
+			EnableProfilesV2:    profilesV2Enabled,
 			VolumeContext:       vc,
 			IsEphemeral:         vc[VolumeContextKeyEphemeral] == util.TrueStr,
 		})
@@ -648,8 +654,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		args.fuseMountOptions = overrideStorageEndpointInternal(args.fuseMountOptions, storageEndpoint)
 	}
 
-	// Start to mount
-	if err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions); err != nil {
+	// Start to mount. Pass both LSSD volumes and LSSD override volumes so other volumes in the same Pod can subtract the overrides from the LSSD budget.
+	if pm, ok := s.mounter.(profileMounter); ok && profilesV2Enabled && (profile.LSSDFileCacheEnabled() || profile.LSSDFileCacheOverrideBytes() != 0) {
+		err = pm.MountWithProfile(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions, profile)
+	} else {
+		err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions)
+	}
+	if err != nil {
 		return nil, status.Errorf(symlinkOrInternalCode(err), "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
 	}
 

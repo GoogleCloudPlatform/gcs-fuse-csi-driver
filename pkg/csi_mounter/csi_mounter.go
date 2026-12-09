@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
 	sidecarmounter "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/sidecar_mounter"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
@@ -48,12 +50,23 @@ var (
 	fchownatFunc = unix.Fchownat
 )
 
+// podProfileState tracks the LSSD profile volumes and overrides for a single Pod.
+// This only tracks volumes within the same Pod, not across other Pods on the node.
+type podProfileState struct {
+	lssdVolumes   map[string]struct{}
+	lssdOverrides map[string]int64
+	pending       int
+}
+
 // Mounter provides the Cloud Storage FUSE CSI implementation of mount.Interface
 // for the linux platform.
 type Mounter struct {
 	mount.MounterForceUnmounter
 	mux           sync.Mutex
 	fuseSocketDir string
+	// Separate lock for podProfiles so Accept() does not block behind slow mount syscalls holding mux.
+	profileMu   sync.Mutex
+	podProfiles map[string]*podProfileState
 }
 
 // New returns a mount.MounterForceUnmounter for the current system.
@@ -66,13 +79,27 @@ func New(mounterPath, fuseSocketDir string) (mount.Interface, error) {
 	}
 
 	return &Mounter{
-		m,
-		sync.Mutex{},
-		fuseSocketDir,
+		MounterForceUnmounter: m,
+		fuseSocketDir:         fuseSocketDir,
 	}, nil
 }
 
+// Mount mounts a GCS FUSE volume and passes the mount options to the sidecar mounter.
 func (m *Mounter) Mount(source string, target string, fstype string, options []string) error {
+	return m.mount(source, target, fstype, options, nil)
+}
+
+// MountWithProfile mounts a volume and records its LSSD cache usage for the Pod.
+// When the sidecar connects to the socket, LSSD volumes divide the remaining Pod LSSD budget.
+func (m *Mounter) MountWithProfile(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
+	// V1, non-LSSD, and 0-override volumes do not need Pod-level splitting.
+	if !profile.LSSDFileCacheEnabled() && profile.LSSDFileCacheOverrideBytes() == 0 {
+		return m.mount(source, target, fstype, options, nil)
+	}
+	return m.mount(source, target, fstype, options, profile)
+}
+
+func (m *Mounter) mount(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
@@ -81,15 +108,18 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		return err
 	}
 
-	// Prepare sidecar mounter MountConfig
-	mc := sidecarmounter.MountConfig{
-		BucketName: source,
-		Options:    sidecarMountOptions,
-	}
+	var msg []byte
+	if !profile.LSSDFileCacheEnabled() {
+		// Prepare sidecar mounter MountConfig
+		mc := sidecarmounter.MountConfig{
+			BucketName: source,
+			Options:    sidecarMountOptions,
+		}
 
-	msg, err := json.Marshal(mc)
-	if err != nil {
-		return fmt.Errorf("failed to marshal sidecar mounter MountConfig %v: %w", mc, err)
+		msg, err = json.Marshal(mc)
+		if err != nil {
+			return fmt.Errorf("failed to marshal sidecar mounter MountConfig %v: %w", mc, err)
+		}
 	}
 
 	podID, volumeName, _ := util.ParsePodIDVolumeFromTargetpath(target)
@@ -135,6 +165,12 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		return err
 	}
 
+	// Record this volume before starting Accept. Kubelet waits for all volumes in the Pod to finish
+	// NodePublishVolume before starting the sidecar, so every volume is recorded before Accept returns.
+	if profile != nil {
+		m.addProfileVolume(podID, volumeName, profile.LSSDFileCacheEnabled(), profile.LSSDFileCacheOverrideBytes())
+	}
+
 	// Close the listener and fd after 1 hour timeout
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	// Since we close the fd, we don't support standalone sidecar restarts.
@@ -147,7 +183,7 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 	}()
 
 	// Asynchronously waiting for the sidecar container to connect to the listener
-	go startAcceptConn(listener, logPrefix, msg, fd, cancel)
+	go m.startAcceptConn(listener, logPrefix, source, podID, sidecarMountOptions, profile, msg, fd, cancel)
 
 	return nil
 }
@@ -290,8 +326,76 @@ func (m *Mounter) CleanupSocket(target string) {
 	}
 }
 
-func startAcceptConn(l net.Listener, logPrefix string, msg []byte, fd int, cancel context.CancelFunc) {
+// addProfileVolume adds an LSSD volume or LSSD override volume to the Pod's state.
+func (m *Mounter) addProfileVolume(podID, volumeName string, lssdEnabled bool, lssdOverrideBytes int64) {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	if m.podProfiles == nil {
+		m.podProfiles = make(map[string]*podProfileState)
+	}
+	st := m.podProfiles[podID]
+	if st == nil {
+		st = &podProfileState{
+			lssdVolumes:   make(map[string]struct{}),
+			lssdOverrides: make(map[string]int64),
+		}
+		m.podProfiles[podID] = st
+	}
+	if lssdEnabled {
+		st.lssdVolumes[volumeName] = struct{}{}
+		delete(st.lssdOverrides, volumeName)
+	} else if lssdOverrideBytes > 0 || lssdOverrideBytes == -1 {
+		st.lssdOverrides[volumeName] = lssdOverrideBytes
+		delete(st.lssdVolumes, volumeName)
+	}
+	st.pending++
+}
+
+// podCacheUsage returns the LSSD volume count and total LSSD override bytes for this Pod.
+func (m *Mounter) podCacheUsage(podID string) profiles.PodCacheUsage {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	st := m.podProfiles[podID]
+	if st == nil {
+		return profiles.PodCacheUsage{LSSDVolumeCount: 1}
+	}
+	usage := profiles.PodCacheUsage{LSSDVolumeCount: len(st.lssdVolumes)}
+	for _, overrideBytes := range st.lssdOverrides {
+		if overrideBytes == -1 {
+			usage.HasInfiniteLSSDOverride = true
+		} else if overrideBytes > 0 {
+			if overrideBytes > math.MaxInt64-usage.LSSDReservedBytes {
+				usage.LSSDReservedBytes = math.MaxInt64
+			} else {
+				usage.LSSDReservedBytes += overrideBytes
+			}
+		}
+	}
+	return usage
+}
+
+// doneProfileVolume marks one volume listener as finished and deletes the Pod entry once all listeners exit.
+// Volume entries stay in the map until the last listener exits so later volumes still see the full count.
+func (m *Mounter) doneProfileVolume(podID string) {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	st := m.podProfiles[podID]
+	if st == nil {
+		return
+	}
+	st.pending--
+	if st.pending <= 0 {
+		delete(m.podProfiles, podID)
+	}
+}
+
+// startAcceptConn waits for the sidecar to connect, splits the V2 LSSD cache budget if needed,
+// and sends the /dev/fuse fd and MountConfig over the Unix socket.
+func (m *Mounter) startAcceptConn(l net.Listener, logPrefix, source, podID string, sidecarMountOptions []string, profile *profiles.ProfileConfig, msg []byte, fd int, cancel context.CancelFunc) {
 	defer cancel()
+	if profile != nil {
+		defer m.doneProfileVolume(podID)
+	}
 
 	klog.V(4).Infof("%v start to accept connections to the listener.", logPrefix)
 	a, err := l.Accept()
@@ -301,6 +405,20 @@ func startAcceptConn(l net.Listener, logPrefix string, msg []byte, fd int, cance
 		return
 	}
 	defer a.Close()
+
+	if profile.LSSDFileCacheEnabled() {
+		finalOpts := profile.SplitCacheBudgets(sidecarMountOptions, m.podCacheUsage(podID))
+		mc := sidecarmounter.MountConfig{
+			BucketName: source,
+			Options:    finalOpts,
+		}
+		msg, err = json.Marshal(mc)
+		if err != nil {
+			klog.Errorf("%v failed to marshal sidecar mounter MountConfig %v: %v", logPrefix, mc, err)
+
+			return
+		}
+	}
 
 	klog.V(4).Infof("%v start to send file descriptor and mount options", logPrefix)
 	if err = util.SendMsg(a, fd, msg); err != nil {

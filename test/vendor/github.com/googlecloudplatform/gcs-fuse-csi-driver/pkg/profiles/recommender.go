@@ -87,11 +87,29 @@ const (
 // ProfileConfig holds the consolidated configuration for a volume profile,
 // derived from PersistentVolume annotations and StorageClass parameters.
 type ProfileConfig struct {
-	pvDetails     *pvDetails   // Details extracted from the PersistentVolume.
-	nodeDetails   *nodeDetails // Details extracted from the Node.
-	scDetails     *scDetails   // Details extracted from the SC.
-	podDetails    *podDetails  // Details extracted from the Pod.
-	useProfilesV2 bool         // Whether this PV uses the V2 recommendation path.
+	pvDetails                  *pvDetails              // Details extracted from the PersistentVolume.
+	nodeDetails                *nodeDetails            // Details extracted from the Node.
+	scDetails                  *scDetails              // Details extracted from the SC.
+	podDetails                 *podDetails             // Details extracted from the Pod.
+	useProfilesV2              bool                    // Whether this PV uses the V2 recommendation path.
+	deferredRecommendation     *deferredRecommendation // Saved on V2 so LSSD budget splitting and logging can wait until the sidecar connects.
+	lssdFileCacheOverrideBytes int64                   // User's file-cache size override on LSSD in bytes (>0 finite, -1 infinite, 0 ignored/unset).
+}
+
+// PodCacheUsage holds the LSSD volume count and overrides for one Pod.
+// Only volumes in the same Pod are counted, not other Pods on the node.
+type PodCacheUsage struct {
+	LSSDVolumeCount         int   // LSSD volumes in the Pod that share the remaining budget (excludes override volumes).
+	LSSDReservedBytes       int64 // Total bytes taken by finite positive file-cache overrides in the Pod.
+	HasInfiniteLSSDOverride bool  // True if any volume in the Pod set file-cache:max-size-mb:-1.
+}
+
+// deferredRecommendation saves the V2 recommendation inputs until SplitCacheBudgets runs on sidecar connect.
+type deferredRecommendation struct {
+	recommendation         *recommendation
+	overrides              *cacheOverrides
+	memoryBudget           int64 // Already divided by profileVolumeCount.
+	ephemeralStorageBudget int64 // Full Pod LSSD budget; split when SplitCacheBudgets runs.
 }
 
 // pvDetails holds a parsed summary of information about a PersistentVolume that are relevant to the recommender.
@@ -118,7 +136,8 @@ type podDetails struct {
 	name               string // The name of the Pod.
 	containerName      string // The name of the container (sidecar or mounter).
 	labels             map[string]string
-	profileVolumeCount int // Number of profile volumes in the Pod from annotation, or 1 if unset or invalid.
+	profileVolumeCount int  // Number of profile volumes in the Pod from annotation, or 1 if unset or invalid.
+	lssdVolumeCount    *int // LSSD volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
 }
 
 // scDetails holds a parsed summary of information about a StorageClass that are relevant to the recommender.
@@ -211,6 +230,91 @@ func (c *ProfileConfig) SetBucketLocationType(locationType string) {
 		return
 	}
 	c.pvDetails.locationType = locationType
+}
+
+// LSSDFileCacheEnabled reports whether Profiles V2 recommended a Local SSD file cache for this volume.
+func (c *ProfileConfig) LSSDFileCacheEnabled() bool {
+	return c != nil && c.useProfilesV2 && c.deferredRecommendation != nil &&
+		c.deferredRecommendation.recommendation.fileCacheBytes != 0 &&
+		c.deferredRecommendation.recommendation.fileCacheMedium == util.MediumLSSD
+}
+
+// LSSDFileCacheOverrideBytes returns the user's file-cache override in bytes if it uses node LSSD
+// (>0 for a fixed size, -1 for infinite, or 0 if unset/disabled/not on LSSD).
+func (c *ProfileConfig) LSSDFileCacheOverrideBytes() int64 {
+	if c == nil || !c.useProfilesV2 {
+		return 0
+	}
+	return c.lssdFileCacheOverrideBytes
+}
+
+// SplitCacheBudgets subtracts any finite LSSD overrides in the Pod, divides the leftover LSSD budget
+// across LSSD volumes, updates file-cache:max-size-mb, and logs the final recommendation.
+// Call this even when LSSDVolumeCount is 1 so the deferred recommendation log still gets printed.
+// Only volumes in the same Pod are counted, not other Pods on the node.
+func (c *ProfileConfig) SplitCacheBudgets(mountOptions []string, usage PodCacheUsage) []string {
+	if !c.LSSDFileCacheEnabled() {
+		return mountOptions
+	}
+	lssdVolumeCount := usage.LSSDVolumeCount
+	if lssdVolumeCount < 1 {
+		lssdVolumeCount = 1
+	}
+
+	rec := *c.deferredRecommendation.recommendation
+	ephemeralBudget := c.deferredRecommendation.ephemeralStorageBudget
+	updated := mountOptions
+
+	if usage.HasInfiniteLSSDOverride {
+		klog.Warningf("Another volume in Pod %s/%s has an infinite (-1) file cache override; splitting remaining LSSD file cache budget for PV %q.", c.podDetails.namespace, c.podDetails.name, c.pvDetails.name)
+	}
+
+	if usage.LSSDReservedBytes > 0 || lssdVolumeCount > 1 {
+		origBudget := ephemeralBudget
+		if usage.LSSDReservedBytes >= ephemeralBudget {
+			ephemeralBudget = 0
+		} else if usage.LSSDReservedBytes > 0 {
+			ephemeralBudget -= usage.LSSDReservedBytes
+		}
+		ephemeralBudget /= int64(lssdVolumeCount)
+		// In V2, an LSSD file cache gets the full remaining ephemeral storage budget.
+		rec.fileCacheBytes = ephemeralBudget
+		if rec.fileCacheBytes == 0 {
+			if usage.LSSDReservedBytes > 0 {
+				klog.Warningf("File cache overrides (%d MiB) in Pod %s/%s leave no ephemeral storage budget (budget %d MiB across %d LSSD volumes); disabling file cache for PV %q.", bytesToMiB(usage.LSSDReservedBytes), c.podDetails.namespace, c.podDetails.name, bytesToMiB(origBudget), lssdVolumeCount, c.pvDetails.name)
+			}
+			rec.fileCacheMedium = ""
+		}
+
+		newOpt := fmt.Sprintf("%s:%d", fileCacheConfigFileKey, bytesToMiB(rec.fileCacheBytes))
+		updated = slices.Clone(mountOptions)
+		replaced := false
+		for i, opt := range updated {
+			if key, _ := getMountOptionKey(opt); key == fileCacheConfigFileKey {
+				updated[i] = newOpt
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			klog.Errorf("Expected mount option %q not found when splitting LSSD file cache for PV %q", fileCacheConfigFileKey, c.pvDetails.name)
+		}
+		if rec.fileCacheBytes == 0 {
+			updated = slices.DeleteFunc(updated, func(opt string) bool {
+				key, _ := getMountOptionKey(opt)
+				return strings.EqualFold(key, util.FileCacheMediumConst)
+			})
+		}
+	}
+
+	logCfg := *c
+	podCopy := *c.podDetails
+	podCopy.lssdVolumeCount = ptr.To(lssdVolumeCount)
+	logCfg.podDetails = &podCopy
+	if err := logRecommendation(&logCfg, &rec, &cacheRequirements{}, c.deferredRecommendation.overrides, c.deferredRecommendation.memoryBudget, ephemeralBudget); err != nil {
+		klog.Errorf("Failed to log recommendation for PV %q: %v", c.pvDetails.name, err)
+	}
+	return updated
 }
 
 // MergeSCMountOptionsOnMissingKeys returns userMountOptions merged with the StorageClass mount options.
@@ -412,6 +516,7 @@ type GCSFuseCSIRecommendationLog struct {
 		ContainerLimitMemoryBytes            int64  `json:"containerLimitMemoryBytes"`
 		ContainerLimitEphemeralStorageBytes  int64  `json:"containerLimitEphemeralStorageBytes"`
 		ProfileVolumeCount                   *int   `json:"profileVolumeCount,omitempty"`
+		LSSDVolumeCount                      *int   `json:"lssdVolumeCount,omitempty"`
 		FuseBudgetMemoryBytes                int64  `json:"fuseBudgetMemoryBytes"`
 		FuseBudgetEphemeralStorageBytes      int64  `json:"fuseBudgetEphemeralStorageBytes"`
 	} `json:"inputSignals"`
@@ -478,6 +583,7 @@ func marshalRecommendationLog(config *ProfileConfig, recommendation *recommendat
 		logEntry.InputSignals.BucketHNSEnabled = ptr.To(config.pvDetails.hnsEnabled)
 	} else {
 		logEntry.InputSignals.ProfileVolumeCount = ptr.To(config.podDetails.profileVolumeCount)
+		logEntry.InputSignals.LSSDVolumeCount = config.podDetails.lssdVolumeCount
 	}
 	logEntry.InputSignals.BucketLocationType = config.pvDetails.locationType
 
@@ -674,6 +780,8 @@ func recommendCacheConfigs(mountOptions []string, config *ProfileConfig) (*recom
 
 // recommendCacheConfigsV2 calculates recommended cache sizes and medium from node and container resources without bucket scan signals.
 func recommendCacheConfigsV2(mountOptions []string, config *ProfileConfig) (*recommendation, error) {
+	config.deferredRecommendation = nil
+	config.lssdFileCacheOverrideBytes = 0
 	recommendation := &recommendation{}
 
 	// Calculate memory and ephemeral storage budgets.
@@ -704,10 +812,46 @@ func recommendCacheConfigsV2(mountOptions []string, config *ProfileConfig) (*rec
 		recommendation.fileCacheMedium = ""
 	}
 
+	// Save non-zero file-cache overrides that use node LSSD so other LSSD volumes
+	// in the same Pod can subtract fixed overrides or log a warning on -1.
+	if cacheOverrides.fileCacheBytes != nil && !config.customFileCacheEnabled() && config.nodeDetails.hasLocalSSDEphemeralStorageAnnotation && !hasRAMFileCacheMedium(mountOptions) {
+		overrideBytes := *cacheOverrides.fileCacheBytes
+		if overrideBytes == -1 {
+			config.lssdFileCacheOverrideBytes = -1
+		} else if overrideBytes > 0 {
+			if overrideBytes > ephemeralStorageBudget {
+				klog.Warningf("File cache size override %d MiB for PV %q and Pod %s/%s exceeds ephemeral storage budget %d MiB.", bytesToMiB(overrideBytes), config.pvDetails.name, config.podDetails.namespace, config.podDetails.name, bytesToMiB(ephemeralStorageBudget))
+			}
+			config.lssdFileCacheOverrideBytes = overrideBytes
+		}
+	}
+
+	// Wait to log until the sidecar connects so csi_mounter can split the LSSD budget across the Pod first.
+	if recommendation.fileCacheBytes != 0 && recommendation.fileCacheMedium == util.MediumLSSD && !hasRAMFileCacheMedium(mountOptions) {
+		config.deferredRecommendation = &deferredRecommendation{
+			recommendation:         recommendation,
+			overrides:              cacheOverrides,
+			memoryBudget:           memoryBudget,
+			ephemeralStorageBudget: ephemeralStorageBudget,
+		}
+		return recommendation, nil
+	}
+
 	if err := logRecommendation(config, recommendation, &cacheRequirements{}, cacheOverrides, memoryBudget, ephemeralStorageBudget); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to log recommendation: %v", err)
 	}
 	return recommendation, nil
+}
+
+func hasRAMFileCacheMedium(mountOptions []string) bool {
+	isRAM := false
+	for _, opt := range mountOptions {
+		key, val := getMountOptionKey(opt)
+		if strings.EqualFold(key, util.FileCacheMediumConst) {
+			isRAM = strings.EqualFold(val, util.MediumRAM)
+		}
+	}
+	return isRAM
 }
 
 // recommendFileCacheSizeAndMedium determines the optimal file cache size and medium.
