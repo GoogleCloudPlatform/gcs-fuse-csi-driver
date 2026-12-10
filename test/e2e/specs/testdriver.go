@@ -245,7 +245,10 @@ func (n *GCSFuseCSITestDriver) CreateVolume(ctx context.Context, config *storage
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 		case EnableKernelParamsPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
-		case ProfilesOverrideAllOverridablePrefix, SharedMountProfilesPrefix:
+		case ProfilesOverrideAllOverridablePrefix:
+			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, ProfilesAnywhereCacheBucketPrefix)
+			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
+		case SharedMountProfilesPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
 		case ProfilesControllerCrashTestPrefix:
@@ -603,6 +606,11 @@ func (n *GCSFuseCSITestDriver) RemoveIAMPolicy(ctx context.Context, bucket *stor
 
 // createBucket creates a GCS bucket.
 func (n *GCSFuseCSITestDriver) createBucket(ctx context.Context, serviceAccountNamespace string) string {
+	return n.createBucketWithPrefix(ctx, serviceAccountNamespace, "")
+}
+
+// createBucketWithPrefix creates a GCS bucket whose name starts with prefix.
+func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, serviceAccountNamespace, prefix string) string {
 	storageService, err := n.prepareStorageService(ctx)
 	if err != nil {
 		e2eframework.Failf("Failed to prepare storage service: %v", err)
@@ -611,7 +619,7 @@ func (n *GCSFuseCSITestDriver) createBucket(ctx context.Context, serviceAccountN
 	// so there is no need to check if the bucket already exists
 	newBucket := &storage.ServiceBucket{
 		Project:                        n.meta.GetProjectID(),
-		Name:                           uuid.NewString(),
+		Name:                           prefix + uuid.NewString(),
 		Location:                       n.bucketLocation,
 		EnableUniformBucketLevelAccess: true,
 		EnableHierarchicalNamespace:    n.EnableHierarchicalNamespace,
