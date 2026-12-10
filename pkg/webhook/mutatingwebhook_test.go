@@ -1324,7 +1324,6 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 		cacheCreatedByUser bool
 		isSharedMount      bool
 		enableProfilesV2   bool
-		profileVolumeCount int
 		expectErr          bool
 	}{
 		{
@@ -1712,7 +1711,7 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 			isSharedMount:      true,
 		},
 		{
-			name: "profiles v2 pod with sidecar skips scheduling gate and sets volume count annotation",
+			name: "profiles v2 pod with sidecar skips scheduling gate",
 			inputPod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "v2-pod",
@@ -1731,9 +1730,6 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 					Name: "v2-pod",
 					Labels: map[string]string{
 						GcsfuseProfilesManagedLabel: "true",
-					},
-					Annotations: map[string]string{
-						GcsfuseProfileVolumeCountAnnotation: "2",
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -1752,17 +1748,13 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 					},
 				},
 			},
-			enableProfilesV2:   true,
-			profileVolumeCount: 2,
+			enableProfilesV2: true,
 		},
 		{
-			name: "profiles v2 pod overwrites pre-existing volume count annotation and keeps unrelated gate",
+			name: "profiles v2 pod skips scheduling gate and keeps unrelated gate",
 			inputPod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "v2-pod-existing",
-					Annotations: map[string]string{
-						GcsfuseProfileVolumeCountAnnotation: "99",
-					},
 				},
 				Spec: corev1.PodSpec{
 					SchedulingGates: []corev1.PodSchedulingGate{{Name: "example.com/custom-gate"}},
@@ -1779,9 +1771,6 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 					Name: "v2-pod-existing",
 					Labels: map[string]string{
 						GcsfuseProfilesManagedLabel: "true",
-					},
-					Annotations: map[string]string{
-						GcsfuseProfileVolumeCountAnnotation: "1",
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -1801,8 +1790,7 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 					},
 				},
 			},
-			enableProfilesV2:   true,
-			profileVolumeCount: 1,
+			enableProfilesV2: true,
 		},
 	}
 
@@ -1813,7 +1801,7 @@ func TestModifyPodSpecForGCSFuseProfiles(t *testing.T) {
 
 			// The function doesn't actually use the client or context,
 			// so we can pass in nil or empty values.
-			err := ModifyPodSpecForGCSFuseProfiles(podToModify, tc.cacheCreatedByUser, tc.isSharedMount, tc.enableProfilesV2, tc.profileVolumeCount)
+			err := ModifyPodSpecForGCSFuseProfiles(podToModify, tc.cacheCreatedByUser, tc.isSharedMount, tc.enableProfilesV2)
 			if err != nil || tc.expectErr {
 				if !tc.expectErr {
 					t.Fatalf("ModifyPodSpecForGcsfuseProfiles() returned an unexpected error: %v", err)
@@ -3214,23 +3202,21 @@ func TestProfilesV2PodMutation(t *testing.T) {
 		includeInlineCSI  bool
 		wantProfileLabel  bool
 		wantGate          bool
-		wantVolumeCount   string
 	}{
 		{
-			name:             "V1 adds scheduling gate and omits volume count annotation",
+			name:             "V1 adds scheduling gate",
 			enableProfiles:   true,
 			pvcNames:         []string{"pvc-train", "pvc-serve"},
 			wantProfileLabel: true,
 			wantGate:         true,
 		},
 		{
-			name:             "V2 counts distinct profile PVCs and ignores duplicates, non-profile, missing, and inline CSI",
+			name:             "V2 adds profile label without scheduling gate when any profile PVC is present",
 			enableProfiles:   true,
 			enableProfilesV2: true,
-			pvcNames:         []string{"pvc-train", "pvc-serve", "pvc-train", "pvc-plain", "pvc-no-sc", "pvc-missing"},
+			pvcNames:         []string{"pvc-plain", "pvc-no-sc", "pvc-missing", "pvc-train", "pvc-serve"},
 			includeInlineCSI: true,
 			wantProfileLabel: true,
-			wantVolumeCount:  "2",
 		},
 		{
 			name:             "V2 skips profile mutations when no profile PVCs are present",
@@ -3244,7 +3230,7 @@ func TestProfilesV2PodMutation(t *testing.T) {
 			pvcNames:         []string{"pvc-train"},
 		},
 		{
-			name:              "V2 shared mount pod gets profile label without scheduling gate or volume count",
+			name:              "V2 shared mount pod gets profile label without scheduling gate",
 			enableProfiles:    true,
 			enableProfilesV2:  true,
 			enableSharedMount: true,
@@ -3252,8 +3238,6 @@ func TestProfilesV2PodMutation(t *testing.T) {
 			wantProfileLabel:  true,
 		},
 	}
-
-	countPatchPath := "/metadata/annotations/" + strings.ReplaceAll(GcsfuseProfileVolumeCountAnnotation, "/", "~1")
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3318,7 +3302,6 @@ func TestProfilesV2PodMutation(t *testing.T) {
 			}
 
 			var gotProfileLabel, gotGate bool
-			var gotVolumeCount string
 			for _, p := range got.Patches {
 				switch p.Path {
 				case "/metadata/labels":
@@ -3327,13 +3310,14 @@ func TestProfilesV2PodMutation(t *testing.T) {
 					}
 				case "/spec/schedulingGates":
 					gotGate = true
-				case countPatchPath:
-					gotVolumeCount, _ = p.Value.(string)
+				}
+				if strings.HasPrefix(p.Path, "/metadata/annotations/") {
+					t.Errorf("Handle() unexpectedly patched pod annotation: %+v", p)
 				}
 			}
-			if gotProfileLabel != tc.wantProfileLabel || gotGate != tc.wantGate || gotVolumeCount != tc.wantVolumeCount {
-				t.Errorf("Handle() profileLabel=%t, gate=%t, volumeCount=%q; want %t, %t, %q (patches: %+v)",
-					gotProfileLabel, gotGate, gotVolumeCount, tc.wantProfileLabel, tc.wantGate, tc.wantVolumeCount, got.Patches)
+			if gotProfileLabel != tc.wantProfileLabel || gotGate != tc.wantGate {
+				t.Errorf("Handle() profileLabel=%t, gate=%t; want %t, %t (patches: %+v)",
+					gotProfileLabel, gotGate, tc.wantProfileLabel, tc.wantGate, got.Patches)
 			}
 		})
 	}

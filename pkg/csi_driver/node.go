@@ -654,8 +654,9 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		args.fuseMountOptions = overrideStorageEndpointInternal(args.fuseMountOptions, storageEndpoint)
 	}
 
-	// Start to mount. Pass both LSSD volumes and LSSD override volumes so other volumes in the same Pod can subtract the overrides from the LSSD budget.
-	if pm, ok := s.mounter.(profileMounter); ok && profilesV2Enabled && (profile.LSSDFileCacheEnabled() || profile.LSSDFileCacheOverrideBytes() != 0) {
+	// Start to mount. Pass profiles with auto or non-zero override caches so csi_mounter
+	// can split the Pod's stat-cache and LSSD budgets once the sidecar connects.
+	if pm, ok := s.mounter.(profileMounter); ok && profilesV2Enabled && profile != nil && profile.NeedsPodCacheTracking() {
 		err = pm.MountWithProfile(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions, profile)
 	} else {
 		err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions)

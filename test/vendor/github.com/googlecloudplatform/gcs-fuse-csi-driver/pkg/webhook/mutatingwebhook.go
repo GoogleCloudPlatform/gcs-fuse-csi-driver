@@ -251,12 +251,12 @@ func (si *SidecarInjector) Handle(ctx context.Context, req admission.Request) ad
 	if hasSharedNodeMount {
 		// Inject gcsfuse profiles label (and scheduling gate for V1) if any volume uses a profile StorageClass.
 		if si.Config.EnableGcsfuseProfiles {
-			profileVolumeCount, err := si.countProfileVolumes(pod)
+			profilesEnabled, err := si.IsGCSFuseProfilesEnabled(pod)
 			if err != nil {
 				return admission.Errored(http.StatusBadRequest, err)
 			}
-			if profileVolumeCount > 0 {
-				if err := ModifyPodSpecForGCSFuseProfiles(pod, false, true, si.Config.EnableGcsfuseProfilesV2, profileVolumeCount); err != nil {
+			if profilesEnabled {
+				if err := ModifyPodSpecForGCSFuseProfiles(pod, false, true, si.Config.EnableGcsfuseProfilesV2); err != nil {
 					return admission.Errored(http.StatusBadRequest, err)
 				}
 				marshaledPod, err := json.Marshal(pod)
@@ -402,13 +402,13 @@ func (si *SidecarInjector) Handle(ctx context.Context, req admission.Request) ad
 	if si.Config.EnableGcsfuseProfiles {
 		klog.Infof("GCSFuse profiles feature flag is enabled")
 		// Handle gcsfuse profiles spec modifications if using gcsfuse profile enabled buckets
-		profileVolumeCount, err := si.countProfileVolumes(pod)
+		profilesEnabled, err := si.IsGCSFuseProfilesEnabled(pod)
 		if err != nil {
 			return admission.Errored(http.StatusBadRequest, err)
 		}
-		if profileVolumeCount > 0 {
-			klog.Infof("Pod %s/%s (generateName %q) has %d volume(s) using gcsfuse profiles", pod.Namespace, pod.Name, pod.GenerateName, profileVolumeCount)
-			if err := ModifyPodSpecForGCSFuseProfiles(pod, cacheCreatedByUser, false, si.Config.EnableGcsfuseProfilesV2, profileVolumeCount); err != nil {
+		if profilesEnabled {
+			klog.Infof("Pod %s/%s (generateName %q) has a volume using gcsfuse profiles", pod.Namespace, pod.Name, pod.GenerateName)
+			if err := ModifyPodSpecForGCSFuseProfiles(pod, cacheCreatedByUser, false, si.Config.EnableGcsfuseProfilesV2); err != nil {
 				return admission.Errored(http.StatusBadRequest, err)
 			}
 		}
@@ -460,7 +460,7 @@ func audienceForInjectedSATokenVolume(projectID string, pod *corev1.Pod) string 
 }
 
 // ModifyPodSpecForGCSFuseProfiles adds gcsfuse profile metadata, optional scheduling gate, and placeholder file cache volumes to the pod spec.
-func ModifyPodSpecForGCSFuseProfiles(pod *corev1.Pod, cacheCreatedByUser, isSharedMount, enableProfilesV2 bool, profileVolumeCount int) error {
+func ModifyPodSpecForGCSFuseProfiles(pod *corev1.Pod, cacheCreatedByUser, isSharedMount, enableProfilesV2 bool) error {
 	// Always apply the gcsfuse profile label when gcsfuse profiles are enabled for pod informer's Kubernetes API efficient filtering
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string)
@@ -493,15 +493,6 @@ func ModifyPodSpecForGCSFuseProfiles(pod *corev1.Pod, cacheCreatedByUser, isShar
 
 	if isSharedMount {
 		return nil
-	}
-
-	// Record the distinct profile PVC count so CSI Node can split the sidecar stat-cache memory budget.
-	// Skipped for shared mount above since it runs in a separate mounter pod instead of a per-pod sidecar.
-	if enableProfilesV2 {
-		if pod.Annotations == nil {
-			pod.Annotations = make(map[string]string)
-		}
-		pod.Annotations[GcsfuseProfileVolumeCountAnnotation] = strconv.Itoa(profileVolumeCount)
 	}
 
 	// Inject placeholder file cache volumes
@@ -593,19 +584,18 @@ func (si *SidecarInjector) profileStorageClass(namespace string, volume corev1.V
 	return sc, nil
 }
 
-// countProfileVolumes counts distinct profile PVCs referenced by the pod's volumes.
-func (si *SidecarInjector) countProfileVolumes(pod *corev1.Pod) (int, error) {
-	profilePVCs := make(map[string]struct{})
+// IsGCSFuseProfilesEnabled checks if any volume is using the gcsfuse profiles feature.
+func (si *SidecarInjector) IsGCSFuseProfilesEnabled(pod *corev1.Pod) (bool, error) {
 	for _, volume := range pod.Spec.Volumes {
 		sc, err := si.profileStorageClass(pod.Namespace, volume)
 		if err != nil {
-			return 0, err
+			return false, err
 		}
 		if sc != nil {
-			profilePVCs[volume.PersistentVolumeClaim.ClaimName] = struct{}{}
+			return true, nil
 		}
 	}
-	return len(profilePVCs), nil
+	return false, nil
 }
 
 // VolumeExists checks if a volume with a specific name already exists in the pod's volumes

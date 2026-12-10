@@ -50,11 +50,18 @@ var (
 	fchownatFunc = unix.Fchownat
 )
 
-// podProfileState tracks the LSSD profile volumes and overrides for a single Pod.
+// cacheTracker records which volumes of a Pod use one cache budget.
+// Entries are keyed by volume name so mounting the same volume again replaces its entry.
+type cacheTracker struct {
+	volumes   map[string]struct{} // Volumes that share what is left of the budget.
+	overrides map[string]int64    // Volumes with a user override in bytes (>0 fixed, -1 infinite).
+}
+
+// podProfileState tracks the stat-cache and LSSD profile volumes and overrides for a single Pod.
 // This only tracks volumes within the same Pod, not across other Pods on the node.
 type podProfileState struct {
-	lssdVolumes   map[string]struct{}
-	lssdOverrides map[string]int64
+	statCache     cacheTracker
+	lssdFileCache cacheTracker
 	pending       int
 }
 
@@ -89,14 +96,18 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 	return m.mount(source, target, fstype, options, nil)
 }
 
-// MountWithProfile mounts a volume and records its LSSD cache usage for the Pod.
-// When the sidecar connects to the socket, LSSD volumes divide the remaining Pod LSSD budget.
+// MountWithProfile mounts a volume and records its stat-cache and LSSD usage for the Pod.
+// When the sidecar connects to the socket, auto-recommended volumes divide the remaining Pod cache budgets.
 func (m *Mounter) MountWithProfile(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
-	// V1, non-LSSD, and 0-override volumes do not need Pod-level splitting.
-	if !profile.LSSDFileCacheEnabled() && profile.LSSDFileCacheOverrideBytes() == 0 {
+	// V1, non-profile, and zero-cache volumes do not need Pod-level splitting.
+	if !profile.NeedsPodCacheTracking() {
 		return m.mount(source, target, fstype, options, nil)
 	}
 	return m.mount(source, target, fstype, options, profile)
+}
+
+func needsDeferredSplit(profile *profiles.ProfileConfig) bool {
+	return profile.StatCacheEnabled() || profile.LSSDFileCacheEnabled()
 }
 
 func (m *Mounter) mount(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
@@ -109,7 +120,7 @@ func (m *Mounter) mount(source string, target string, fstype string, options []s
 	}
 
 	var msg []byte
-	if !profile.LSSDFileCacheEnabled() {
+	if !needsDeferredSplit(profile) {
 		// Prepare sidecar mounter MountConfig
 		mc := sidecarmounter.MountConfig{
 			BucketName: source,
@@ -168,7 +179,7 @@ func (m *Mounter) mount(source string, target string, fstype string, options []s
 	// Record this volume before starting Accept. Kubelet waits for all volumes in the Pod to finish
 	// NodePublishVolume before starting the sidecar, so every volume is recorded before Accept returns.
 	if profile != nil {
-		m.addProfileVolume(podID, volumeName, profile.LSSDFileCacheEnabled(), profile.LSSDFileCacheOverrideBytes())
+		m.addProfileVolume(podID, volumeName, profile)
 	}
 
 	// Close the listener and fd after 1 hour timeout
@@ -326,8 +337,8 @@ func (m *Mounter) CleanupSocket(target string) {
 	}
 }
 
-// addProfileVolume adds an LSSD volume or LSSD override volume to the Pod's state.
-func (m *Mounter) addProfileVolume(podID, volumeName string, lssdEnabled bool, lssdOverrideBytes int64) {
+// addProfileVolume records a volume's stat-cache and LSSD usage or overrides in the Pod's state.
+func (m *Mounter) addProfileVolume(podID, volumeName string, profile *profiles.ProfileConfig) {
 	m.profileMu.Lock()
 	defer m.profileMu.Unlock()
 	if m.podProfiles == nil {
@@ -335,43 +346,60 @@ func (m *Mounter) addProfileVolume(podID, volumeName string, lssdEnabled bool, l
 	}
 	st := m.podProfiles[podID]
 	if st == nil {
-		st = &podProfileState{
-			lssdVolumes:   make(map[string]struct{}),
-			lssdOverrides: make(map[string]int64),
-		}
+		st = &podProfileState{statCache: newCacheTracker(), lssdFileCache: newCacheTracker()}
 		m.podProfiles[podID] = st
 	}
-	if lssdEnabled {
-		st.lssdVolumes[volumeName] = struct{}{}
-		delete(st.lssdOverrides, volumeName)
-	} else if lssdOverrideBytes > 0 || lssdOverrideBytes == -1 {
-		st.lssdOverrides[volumeName] = lssdOverrideBytes
-		delete(st.lssdVolumes, volumeName)
-	}
+	st.statCache.record(volumeName, profile.StatCacheEnabled(), profile.StatCacheOverrideBytes())
+	st.lssdFileCache.record(volumeName, profile.LSSDFileCacheEnabled(), profile.LSSDFileCacheOverrideBytes())
 	st.pending++
 }
 
-// podCacheUsage returns the LSSD volume count and total LSSD override bytes for this Pod.
+// podCacheUsage returns the stat-cache and LSSD volume counts and total override bytes for this Pod.
 func (m *Mounter) podCacheUsage(podID string) profiles.PodCacheUsage {
 	m.profileMu.Lock()
 	defer m.profileMu.Unlock()
 	st := m.podProfiles[podID]
 	if st == nil {
-		return profiles.PodCacheUsage{LSSDVolumeCount: 1}
+		return profiles.PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1}
 	}
-	usage := profiles.PodCacheUsage{LSSDVolumeCount: len(st.lssdVolumes)}
-	for _, overrideBytes := range st.lssdOverrides {
+	var usage profiles.PodCacheUsage
+	usage.StatCacheVolumeCount, usage.StatCacheReservedBytes, usage.HasInfiniteStatCacheOverride = st.statCache.usage()
+	usage.LSSDVolumeCount, usage.LSSDReservedBytes, usage.HasInfiniteLSSDOverride = st.lssdFileCache.usage()
+	return usage
+}
+
+func newCacheTracker() cacheTracker {
+	return cacheTracker{volumes: make(map[string]struct{}), overrides: make(map[string]int64)}
+}
+
+// record updates the volume's entry to auto, override, or neither.
+func (t *cacheTracker) record(volumeName string, auto bool, overrideBytes int64) {
+	// Clear any previous entry so a retry cannot leave the volume in both maps.
+	delete(t.volumes, volumeName)
+	delete(t.overrides, volumeName)
+	if auto {
+		t.volumes[volumeName] = struct{}{}
+	} else if overrideBytes > 0 || overrideBytes == -1 {
+		t.overrides[volumeName] = overrideBytes
+	}
+}
+
+// usage returns how many volumes share the budget, the total of fixed overrides, and whether any override is infinite.
+func (t *cacheTracker) usage() (int, int64, bool) {
+	var reserved int64
+	var hasInfinite bool
+	for _, overrideBytes := range t.overrides {
 		if overrideBytes == -1 {
-			usage.HasInfiniteLSSDOverride = true
+			hasInfinite = true
 		} else if overrideBytes > 0 {
-			if overrideBytes > math.MaxInt64-usage.LSSDReservedBytes {
-				usage.LSSDReservedBytes = math.MaxInt64
+			if overrideBytes > math.MaxInt64-reserved {
+				reserved = math.MaxInt64
 			} else {
-				usage.LSSDReservedBytes += overrideBytes
+				reserved += overrideBytes
 			}
 		}
 	}
-	return usage
+	return len(t.volumes), reserved, hasInfinite
 }
 
 // doneProfileVolume marks one volume listener as finished and deletes the Pod entry once all listeners exit.
@@ -389,7 +417,7 @@ func (m *Mounter) doneProfileVolume(podID string) {
 	}
 }
 
-// startAcceptConn waits for the sidecar to connect, splits the V2 LSSD cache budget if needed,
+// startAcceptConn waits for the sidecar to connect, splits V2 cache budgets if needed,
 // and sends the /dev/fuse fd and MountConfig over the Unix socket.
 func (m *Mounter) startAcceptConn(l net.Listener, logPrefix, source, podID string, sidecarMountOptions []string, profile *profiles.ProfileConfig, msg []byte, fd int, cancel context.CancelFunc) {
 	defer cancel()
@@ -406,7 +434,7 @@ func (m *Mounter) startAcceptConn(l net.Listener, logPrefix, source, podID strin
 	}
 	defer a.Close()
 
-	if profile.LSSDFileCacheEnabled() {
+	if needsDeferredSplit(profile) {
 		finalOpts := profile.SplitCacheBudgets(sidecarMountOptions, m.podCacheUsage(podID))
 		mc := sidecarmounter.MountConfig{
 			BucketName: source,

@@ -386,12 +386,12 @@ func TestBuildProfileConfig(t *testing.T) {
 			wantErr:    false,
 		},
 		{
-			name:   "flag on, PV has no scan annotations, and Pod has profile volume count 2 - should build V2 config with count 2",
+			name:   "flag on and PV has no scan annotations - should build V2 config",
 			v2Flag: true, targetPath: testTargetPath, nodeName: "test-node",
 			pvConfig:   NewPVConfigBuilder().WithName("test-pv").WithAnnotations(nil).Build(),
 			scConfig:   NewSCConfigBuilder().WithParameters(map[string]string{}).Build(),
 			nodeConfig: NewNodeConfigBuilder().Build(),
-			podConfig:  NewPodConfigBuilder().WithAnnotations(map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "2"}).Build(),
+			podConfig:  NewPodConfigBuilder().Build(),
 			wantConfig: &ProfileConfig{
 				useProfilesV2: true, pvDetails: &pvDetails{name: "test-pv"},
 				scDetails: &scDetails{
@@ -403,7 +403,7 @@ func TestBuildProfileConfig(t *testing.T) {
 					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
 				},
 				podDetails: &podDetails{
-					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 2,
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
 					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
 				},
 			},
@@ -446,7 +446,7 @@ func TestBuildProfileConfig(t *testing.T) {
 					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
 				},
 				podDetails: &podDetails{
-					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 1,
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
 					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
 				},
 			},
@@ -470,7 +470,7 @@ func TestBuildProfileConfig(t *testing.T) {
 					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
 				},
 				podDetails: &podDetails{
-					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 1,
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
 					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
 				},
 			},
@@ -2062,7 +2062,7 @@ func TestRecommendCacheConfigs(t *testing.T) {
 				nodeType: nodeTypeGPU, nodeAllocatables: &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
 				hasLocalSSDEphemeralStorageAnnotation: true, name: "test-gpu-lssd-node",
 			},
-			podDetails: &podDetails{containerLimits: &parsedResourceList{}, name: "test-pod", profileVolumeCount: 1},
+			podDetails: &podDetails{containerLimits: &parsedResourceList{}, name: "test-pod"},
 		}
 		if edit != nil {
 			edit(c)
@@ -2295,7 +2295,6 @@ func TestRecommendCacheConfigs(t *testing.T) {
 			wantErr: true,
 		},
 		{name: "profiles V2 GPU with local SSD and regional bucket - should recommend lssd file cache", config: newV2Config("region", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: 200 * mib, fileCacheMedium: util.MediumLSSD}},
-		{name: "profiles V2 with 2 profile volumes - should halve stat cache budget", config: newV2Config("region", func(c *ProfileConfig) { c.podDetails.profileVolumeCount = 2 }), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 50 * mib, fileCacheBytes: 200 * mib, fileCacheMedium: util.MediumLSSD}},
 		{name: "profiles V2 CPU node - should disable file cache", config: newV2Config("", func(c *ProfileConfig) { c.nodeDetails.nodeType = nodeTypeGeneralPurpose }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 GPU without local SSD - should disable file cache", config: newV2Config("region", func(c *ProfileConfig) { c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 GPU with local SSD and zonal bucket - should disable file cache", config: newV2Config("zone", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib}},
@@ -2308,9 +2307,8 @@ func TestRecommendCacheConfigs(t *testing.T) {
 		{name: "profiles V2 GPU with custom cache volume - should skip location lookup and honor custom volume", config: newV2Config("zone", func(c *ProfileConfig) {
 			c.podDetails.labels = map[string]string{webhook.GcsfuseCacheCreatedByUserLabel: util.TrueStr}
 		}), want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: -1}},
-		{name: "profiles V2 GPU with zero ephemeral storage factor and zero volume count - should skip location lookup and disable file cache", config: newV2Config("region", func(c *ProfileConfig) {
+		{name: "profiles V2 GPU with zero ephemeral storage factor - should skip location lookup and disable file cache", config: newV2Config("region", func(c *ProfileConfig) {
 			c.scDetails.fuseEphemeralStorageAllocatableFactor = 0
-			c.podDetails.profileVolumeCount = 0
 		}), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 TPU with lssd priority - should skip location lookup and disable file cache", config: newV2Config("region", func(c *ProfileConfig) {
 			c.nodeDetails.nodeType = nodeTypeTPU
@@ -3080,31 +3078,6 @@ func TestMergeMapsOnMissingKeys(t *testing.T) {
 	}
 }
 
-func TestParseProfileVolumeCount(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		want        int
-	}{
-		{name: "unset annotation - should return 1", want: 1},
-		{name: "valid positive count - should return parsed count", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: " 3 "}, want: 3},
-		{name: "zero count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "0"}, want: 1},
-		{name: "negative count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "-2"}, want: 1},
-		{name: "invalid non-numeric count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "abc"}, want: 1},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test-ns", Name: "test-pod", Annotations: tc.annotations}}
-			if got := parseProfileVolumeCount(pod); got != tc.want {
-				t.Errorf("parseProfileVolumeCount() = %d, want %d", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestSetBucketLocationType(t *testing.T) {
 	t.Parallel()
 
@@ -3176,30 +3149,39 @@ func TestMarshalRecommendationLog(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		useV2           bool
-		lssdVolumeCount *int
-		wantPresent     []string
-		wantAbsent      []string
+		name                 string
+		useV2                bool
+		statCacheVolumeCount *int
+		lssdVolumeCount      *int
+		wantPresent          []string
+		wantAbsent           []string
 	}{
 		{
-			name:        "V1 keeps bucket scan fields and omits profileVolumeCount",
+			name:        "V1 keeps bucket scan fields and omits V2 volume counts",
 			useV2:       false,
 			wantPresent: append([]string{"bucketLocationType"}, v1ScanKeys...),
-			wantAbsent:  []string{"profileVolumeCount", "lssdVolumeCount"},
+			wantAbsent:  []string{"statCacheVolumeCount", "lssdVolumeCount"},
 		},
 		{
-			name:        "V2 omits bucket scan fields and includes profileVolumeCount",
+			name:        "V2 without split omits bucket scan fields and volume counts",
 			useV2:       true,
-			wantPresent: []string{"bucketLocationType", "profileVolumeCount"},
-			wantAbsent:  append([]string{"lssdVolumeCount"}, v1ScanKeys...),
+			wantPresent: []string{"bucketLocationType"},
+			wantAbsent:  append([]string{"statCacheVolumeCount", "lssdVolumeCount"}, v1ScanKeys...),
 		},
 		{
-			name:            "V2 LSSD includes lssdVolumeCount",
-			useV2:           true,
-			lssdVolumeCount: ptr.To(2),
-			wantPresent:     []string{"bucketLocationType", "profileVolumeCount", "lssdVolumeCount"},
-			wantAbsent:      v1ScanKeys,
+			name:                 "V2 stat cache only includes statCacheVolumeCount",
+			useV2:                true,
+			statCacheVolumeCount: ptr.To(2),
+			wantPresent:          []string{"bucketLocationType", "statCacheVolumeCount"},
+			wantAbsent:           append([]string{"lssdVolumeCount"}, v1ScanKeys...),
+		},
+		{
+			name:                 "V2 stat cache and LSSD includes both volume counts",
+			useV2:                true,
+			statCacheVolumeCount: ptr.To(3),
+			lssdVolumeCount:      ptr.To(2),
+			wantPresent:          []string{"bucketLocationType", "statCacheVolumeCount", "lssdVolumeCount"},
+			wantAbsent:           v1ScanKeys,
 		},
 	}
 
@@ -3214,11 +3196,11 @@ func TestMarshalRecommendationLog(t *testing.T) {
 					nodeAllocatables: &parsedResourceList{},
 				},
 				podDetails: &podDetails{
-					name:               "test-pod",
-					namespace:          "test-ns",
-					profileVolumeCount: 2,
-					lssdVolumeCount:    tc.lssdVolumeCount,
-					containerLimits:    &parsedResourceList{},
+					name:                 "test-pod",
+					namespace:            "test-ns",
+					statCacheVolumeCount: tc.statCacheVolumeCount,
+					lssdVolumeCount:      tc.lssdVolumeCount,
+					containerLimits:      &parsedResourceList{},
 				},
 			}
 			raw, err := marshalRecommendationLog(cfg, &recommendation{}, &cacheRequirements{}, nil, 0, 0)
@@ -3261,7 +3243,63 @@ func newTestLSSDProfileConfig(useV2 bool, locationType string) *ProfileConfig {
 			nodeAllocatables:                      &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
 			hasLocalSSDEphemeralStorageAnnotation: true,
 		},
-		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", profileVolumeCount: 1, containerLimits: &parsedResourceList{}},
+		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", containerLimits: &parsedResourceList{}},
+	}
+}
+
+func TestStatCacheEnabled(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		setup             func() *ProfileConfig
+		mountOpts         []string
+		want              bool
+		wantOverrideBytes int64
+	}{
+		{name: "nil config", setup: func() *ProfileConfig { return nil }},
+		{name: "V1 profile", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }},
+		{name: "V1 profile with finite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, mountOpts: []string{"metadata-cache:stat-cache-max-size-mb:50"}},
+		{name: "V2 regional bucket", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, want: true},
+		{name: "V2 zonal bucket without LSSD", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, want: true},
+		{name: "V2 CPU node without LSSD", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.nodeDetails.nodeType = nodeTypeGeneralPurpose
+			cfg.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false
+			return cfg
+		}, want: true},
+		{name: "V2 zero memory budget", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "zone")
+			cfg.scDetails.fuseMemoryAllocatableFactor = 0
+			return cfg
+		}},
+		{name: "V2 zero override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}},
+		{name: "V2 finite config override with auto LSSD", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"metadata-cache:stat-cache-max-size-mb:40"}, wantOverrideBytes: 40 * mib},
+		{name: "V2 finite CLI override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, mountOpts: []string{"stat-cache-max-size-mb=40"}, wantOverrideBytes: 40 * mib},
+		{name: "V2 infinite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"metadata-cache:stat-cache-max-size-mb:-1"}, wantOverrideBytes: -1},
+		{name: "V2 stat cache cleared when re-evaluated with override", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "zone")
+			_, _ = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+			return cfg
+		}, mountOpts: []string{"metadata-cache:stat-cache-max-size-mb:40"}, wantOverrideBytes: 40 * mib},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.setup()
+			if cfg != nil {
+				if _, err := cfg.MergeRecommendedMountOptionsOnMissingKeys(tc.mountOpts); err != nil {
+					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+				}
+			}
+			if got := cfg.StatCacheEnabled(); got != tc.want {
+				t.Errorf("StatCacheEnabled() = %v, want %v", got, tc.want)
+			}
+			if got := cfg.StatCacheOverrideBytes(); got != tc.wantOverrideBytes {
+				t.Errorf("StatCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+			}
+		})
 	}
 }
 
@@ -3348,33 +3386,50 @@ func captureStdout(t *testing.T, fn func()) string {
 
 func TestSplitCacheBudgets(t *testing.T) {
 	testCases := []struct {
-		name             string
-		setup            func() *ProfileConfig
-		overrideOpts     []string
-		usage            PodCacheUsage
-		checkIdempotent  bool
-		wantDeferred     bool
-		wantOpt          string
-		wantNoMediumFlag bool
-		wantOptsExact    []string
-		wantLogCount     int
-		wantLogBytes     int64
-		wantLogMsg       string
+		name               string
+		setup              func() *ProfileConfig
+		userOpts           []string
+		overrideOpts       []string
+		usage              PodCacheUsage
+		checkIdempotent    bool
+		wantDeferred       bool
+		wantOpts           []string
+		wantNoMediumFlag   bool
+		wantOptsExact      []string
+		wantStatLogCount   *int
+		wantStatLogBytes   *int64
+		wantLSSDLogCount   *int
+		wantLSSDLogBytes   *int64
+		wantLogMsgContains []string
 	}{
-		{name: "single LSSD volume - should keep full budget and log on split", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
-		{name: "two LSSD volumes - should halve budget idempotently without mutating input", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, checkIdempotent: true, wantDeferred: true, wantOpt: "file-cache:max-size-mb:100", wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
-		{name: "three LSSD volumes - should round MiB up", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 3}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:67", wantLogCount: 3, wantLogBytes: 69905066, wantLogMsg: "FileCache: 67MiB (lssd)"},
-		{name: "single LSSD volume with finite override - should subtract reserved bytes", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
-		{name: "two LSSD volumes with finite override - should subtract then split remainder", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:75", wantLogCount: 2, wantLogBytes: 75 * mib, wantLogMsg: "FileCache: 75MiB (lssd)"},
-		{name: "finite overrides equal to budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 200 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
-		{name: "finite overrides exceeding budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 250 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
-		{name: "remainder smaller than volume count - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 200*mib - 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 2, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
-		{name: "infinite override with finite override - should warn and split remaining budget", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib, HasInfiniteLSSDOverride: true}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
-		{name: "non-positive count - should clamp to 1", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 0}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
-		{name: "missing file-cache option - should leave options unchanged and log", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, overrideOpts: []string{"implicit-dirs"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantDeferred: true, wantOptsExact: []string{"implicit-dirs"}, wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
-		{name: "V2 zonal bucket - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:0"},
-		{name: "V1 LSSD - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:100"},
-		{name: "nil config - should be a no-op", setup: func() *ProfileConfig { return nil }, overrideOpts: []string{"file-cache:max-size-mb:200"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOptsExact: []string{"file-cache:max-size-mb:200"}},
+		{name: "single LSSD and stat cache volume - should keep full budgets and log on split", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(200 * mib), wantLogMsgContains: []string{"FileCache: 200MiB (lssd)", "MetadataStatCache: 100MiB"}},
+		{name: "two LSSD and three stat cache volumes - should split both budgets idempotently without mutating input", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 3, LSSDVolumeCount: 2}, checkIdempotent: true, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:34", "file-cache:max-size-mb:100"}, wantStatLogCount: ptr.To(3), wantStatLogBytes: ptr.To(int64(34952533)), wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(100 * mib), wantLogMsgContains: []string{"FileCache: 100MiB (lssd)", "MetadataStatCache: 34MiB"}},
+		{name: "three LSSD volumes - should round MiB up", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 3}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:67"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(3), wantLSSDLogBytes: ptr.To(int64(69905066)), wantLogMsgContains: []string{"FileCache: 67MiB (lssd)", "MetadataStatCache: 100MiB"}},
+		{name: "single LSSD volume with finite override - should subtract reserved bytes", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:150"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(150 * mib), wantLogMsgContains: []string{"FileCache: 150MiB (lssd)"}},
+		{name: "two LSSD volumes with finite override - should subtract then split remainder", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 2, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:75"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(75 * mib), wantLogMsgContains: []string{"FileCache: 75MiB (lssd)"}},
+		{name: "finite LSSD overrides equal to budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1, LSSDReservedBytes: 200 * mib}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:0"}, wantNoMediumFlag: true, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(int64(0)), wantLogMsgContains: []string{"FileCache: 0MiB |"}},
+		{name: "finite LSSD overrides exceeding budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1, LSSDReservedBytes: 250 * mib}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:0"}, wantNoMediumFlag: true, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(int64(0)), wantLogMsgContains: []string{"FileCache: 0MiB |"}},
+		{name: "LSSD remainder smaller than volume count - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 2, LSSDReservedBytes: 200*mib - 1}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:0"}, wantNoMediumFlag: true, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(int64(0)), wantLogMsgContains: []string{"FileCache: 0MiB |"}},
+		{name: "infinite LSSD override with finite override - should warn and split remaining budget", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib, HasInfiniteLSSDOverride: true}, wantDeferred: true, wantOpts: []string{"file-cache:max-size-mb:150"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(150 * mib), wantLogMsgContains: []string{"FileCache: 150MiB (lssd)"}},
+		{name: "V2 zonal bucket - should defer and split only stat cache", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:0"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(50 * mib), wantLogMsgContains: []string{"FileCache: 0MiB | MetadataStatCache: 50MiB"}},
+		{name: "two stat cache volumes with finite override - should subtract then split remainder", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{StatCacheVolumeCount: 2, StatCacheReservedBytes: 30 * mib}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:35", "file-cache:max-size-mb:0"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(35 * mib), wantLogMsgContains: []string{"MetadataStatCache: 35MiB"}},
+		{name: "finite stat cache overrides equal to budget - should disable stat cache without affecting LSSD", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, StatCacheReservedBytes: 100 * mib, LSSDVolumeCount: 2}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0", "file-cache:max-size-mb:100"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(int64(0)), wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(100 * mib), wantLogMsgContains: []string{"FileCache: 100MiB (lssd)", "MetadataStatCache: 0MiB"}},
+		{name: "finite stat cache overrides exceeding budget - should disable stat cache", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{StatCacheVolumeCount: 2, StatCacheReservedBytes: 120 * mib}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(int64(0)), wantLogMsgContains: []string{"MetadataStatCache: 0MiB"}},
+		{name: "stat cache remainder smaller than volume count - should disable stat cache", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{StatCacheVolumeCount: 2, StatCacheReservedBytes: 100*mib - 1}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(int64(0)), wantLogMsgContains: []string{"MetadataStatCache: 0MiB"}},
+		{name: "infinite stat cache override with finite override - should warn and split remaining budget", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{StatCacheVolumeCount: 1, StatCacheReservedBytes: 30 * mib, HasInfiniteStatCacheOverride: true}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:70"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(70 * mib), wantLogMsgContains: []string{"MetadataStatCache: 70MiB"}},
+		{name: "zero memory budget with auto LSSD - should split only LSSD and omit statCacheVolumeCount", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.scDetails.fuseMemoryAllocatableFactor = 0
+			return cfg
+		}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:0", "file-cache:max-size-mb:100"}, wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(100 * mib), wantLogMsgContains: []string{"FileCache: 100MiB (lssd)", "MetadataStatCache: 0MiB"}},
+		{name: "stat cache override with auto LSSD - should split only LSSD and keep stat cache override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, userOpts: []string{"metadata-cache:stat-cache-max-size-mb:40"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, StatCacheReservedBytes: 40 * mib, LSSDVolumeCount: 2}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:40", "file-cache:max-size-mb:100"}, wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(100 * mib), wantLogMsgContains: []string{"FileCache: 100MiB (lssd)", "MetadataStatCache: 40MiB (override)"}},
+		{name: "auto stat cache with RAM file cache medium - should split only stat cache and keep file cache untouched", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, userOpts: []string{"file-cache-medium=ram"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:200", "file-cache-medium=ram"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(50 * mib), wantLogMsgContains: []string{"MetadataStatCache: 50MiB"}},
+		{name: "auto stat cache with LSSD override - should split only stat cache and keep LSSD override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, userOpts: []string{"file-cache:max-size-mb:50"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:50", "file-cache:max-size-mb:50"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(50 * mib), wantLogMsgContains: []string{"FileCache: 50MiB (override)", "MetadataStatCache: 50MiB"}},
+		{name: "non-positive counts - should clamp both to 1", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 0, LSSDVolumeCount: 0}, wantDeferred: true, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}, wantStatLogCount: ptr.To(1), wantStatLogBytes: ptr.To(100 * mib), wantLSSDLogCount: ptr.To(1), wantLSSDLogBytes: ptr.To(200 * mib), wantLogMsgContains: []string{"FileCache: 200MiB (lssd)", "MetadataStatCache: 100MiB"}},
+		{name: "missing cache options - should leave options unchanged and log", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, overrideOpts: []string{"implicit-dirs"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantDeferred: true, wantOptsExact: []string{"implicit-dirs"}, wantStatLogCount: ptr.To(2), wantStatLogBytes: ptr.To(50 * mib), wantLSSDLogCount: ptr.To(2), wantLSSDLogBytes: ptr.To(100 * mib), wantLogMsgContains: []string{"FileCache: 100MiB (lssd)", "MetadataStatCache: 50MiB"}},
+		{name: "V2 with stat cache override and zonal bucket - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, userOpts: []string{"metadata-cache:stat-cache-max-size-mb:40"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantOpts: []string{"metadata-cache:stat-cache-max-size-mb:40", "file-cache:max-size-mb:0"}},
+		{name: "V1 LSSD - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantOpts: []string{"file-cache:max-size-mb:100"}},
+		{name: "nil config - should be a no-op", setup: func() *ProfileConfig { return nil }, overrideOpts: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}, usage: PodCacheUsage{StatCacheVolumeCount: 2, LSSDVolumeCount: 2}, wantOptsExact: []string{"metadata-cache:stat-cache-max-size-mb:100", "file-cache:max-size-mb:200"}},
 	}
 
 	for _, tc := range testCases {
@@ -3384,7 +3439,7 @@ func TestSplitCacheBudgets(t *testing.T) {
 			if cfg != nil {
 				var err error
 				mergeLog := captureStdout(t, func() {
-					mountOpts, err = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+					mountOpts, err = cfg.MergeRecommendedMountOptionsOnMissingKeys(tc.userOpts)
 				})
 				if err != nil {
 					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
@@ -3426,14 +3481,16 @@ func TestSplitCacheBudgets(t *testing.T) {
 					t.Errorf("SplitCacheBudgets() diff (-want +got):\n%s", diff)
 				}
 			}
-			if tc.wantOpt != "" && !slices.Contains(got, tc.wantOpt) {
-				t.Errorf("expected option %q in %v", tc.wantOpt, got)
+			for _, wantOpt := range tc.wantOpts {
+				if !slices.Contains(got, wantOpt) {
+					t.Errorf("expected option %q in %v", wantOpt, got)
+				}
 			}
 			if tc.wantNoMediumFlag && slices.Contains(got, "file-cache-medium=lssd") {
 				t.Errorf("expected file-cache-medium=lssd to be removed in %v", got)
 			}
 
-			if tc.wantLogCount == 0 {
+			if tc.wantStatLogCount == nil && tc.wantLSSDLogCount == nil {
 				if splitLog != "" {
 					t.Errorf("expected no log from SplitCacheBudgets, got %s", splitLog)
 				}
@@ -3444,17 +3501,25 @@ func TestSplitCacheBudgets(t *testing.T) {
 			if err := json.Unmarshal([]byte(splitLog), &entry); err != nil {
 				t.Fatalf("json.Unmarshal(splitLog) error = %v, raw = %q", err, splitLog)
 			}
-			if entry.InputSignals.LSSDVolumeCount == nil || *entry.InputSignals.LSSDVolumeCount != tc.wantLogCount {
-				t.Errorf("expected lssdVolumeCount %d, got %v", tc.wantLogCount, entry.InputSignals.LSSDVolumeCount)
+			if diff := cmp.Diff(tc.wantStatLogCount, entry.InputSignals.StatCacheVolumeCount); diff != "" {
+				t.Errorf("statCacheVolumeCount diff (-want +got):\n%s", diff)
 			}
-			if entry.InputSignals.FuseBudgetEphemeralStorageBytes != tc.wantLogBytes || entry.Decision.FileCacheBytes != tc.wantLogBytes {
-				t.Errorf("expected ephemeral budget and fileCacheBytes %d, got budget=%d cache=%d", tc.wantLogBytes, entry.InputSignals.FuseBudgetEphemeralStorageBytes, entry.Decision.FileCacheBytes)
+			if tc.wantStatLogBytes != nil && (entry.InputSignals.FuseBudgetMemoryBytes != *tc.wantStatLogBytes || entry.Decision.MetadataStatCacheBytes != *tc.wantStatLogBytes) {
+				t.Errorf("expected memory budget and metadataStatCacheBytes %d, got budget=%d cache=%d", *tc.wantStatLogBytes, entry.InputSignals.FuseBudgetMemoryBytes, entry.Decision.MetadataStatCacheBytes)
+			}
+			if diff := cmp.Diff(tc.wantLSSDLogCount, entry.InputSignals.LSSDVolumeCount); diff != "" {
+				t.Errorf("lssdVolumeCount diff (-want +got):\n%s", diff)
+			}
+			if tc.wantLSSDLogBytes != nil && (entry.InputSignals.FuseBudgetEphemeralStorageBytes != *tc.wantLSSDLogBytes || entry.Decision.FileCacheBytes != *tc.wantLSSDLogBytes) {
+				t.Errorf("expected ephemeral budget and fileCacheBytes %d, got budget=%d cache=%d", *tc.wantLSSDLogBytes, entry.InputSignals.FuseBudgetEphemeralStorageBytes, entry.Decision.FileCacheBytes)
 			}
 			if tc.wantNoMediumFlag && entry.Decision.FileCacheMedium != "" {
 				t.Errorf("expected empty fileCacheMedium when disabled, got %q", entry.Decision.FileCacheMedium)
 			}
-			if !strings.Contains(entry.Message, tc.wantLogMsg) {
-				t.Errorf("expected log message to contain %q, got %q", tc.wantLogMsg, entry.Message)
+			for _, wantMsg := range tc.wantLogMsgContains {
+				if !strings.Contains(entry.Message, wantMsg) {
+					t.Errorf("expected log message to contain %q, got %q", wantMsg, entry.Message)
+				}
 			}
 		})
 	}
