@@ -246,7 +246,11 @@ func (n *GCSFuseCSITestDriver) CreateVolume(ctx context.Context, config *storage
 		case EnableKernelParamsPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 		case ProfilesOverrideAllOverridablePrefix:
-			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, ProfilesAnywhereCacheBucketPrefix)
+			prefix := ""
+			if os.Getenv(utils.TestWithAnywhereCacheEnvVar) == "true" && !n.EnableZB && !n.EnableHierarchicalNamespace {
+				prefix = ProfilesAnywhereCacheBucketPrefix
+			}
+			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, prefix)
 			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
 		case SharedMountProfilesPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)

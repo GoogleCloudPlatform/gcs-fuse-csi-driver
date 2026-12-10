@@ -19,6 +19,7 @@ package testsuites
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
@@ -82,9 +83,12 @@ const (
 
 	gcsFuseCsiRecommendationLog = "GCSFuseCSIRecommendation"
 
-	acCreating       = "creating"
-	acReady          = "running"
-	staleACBucketAge = 2 * time.Hour
+	acCreating          = "creating"
+	acReady             = "running"
+	acPaused            = "paused"
+	acDisabled          = "disabled"
+	staleACBucketAge    = 2 * time.Hour
+	staleACSweepTimeout = 2 * time.Minute
 
 	vbm = storagev1.VolumeBindingWaitForFirstConsumer
 
@@ -287,8 +291,8 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 
 	})
 
-	// ginkgo.PrioritySpec should be set to a high value as to guarantee it runs early in e2e queue to prevent timeouts.
-	// Running this test first gives it time to create and delete the anywhere cache which can take up to 2 hours.
+	// ginkgo.PrioritySpec is set high so this test runs early in the e2e queue
+	// when a running AnywhereCache needs time to be disabled and deleted.
 	ginkgo.It("should override profiles all overridable values", ginkgo.SpecPriority(10), func() {
 		err := utils.AddComputeBindingForAC(ctx)
 		if err != nil {
@@ -661,7 +665,40 @@ func (t *gcsFuseCSIProfilesTestSuite) validateAC(vrList []*storageframework.Volu
 }
 
 func isValidAnywhereCacheState(state string) bool {
-	return state == acCreating || state == acReady
+	switch strings.ToLower(state) {
+	case acCreating, acReady:
+		return true
+	default:
+		return false
+	}
+}
+
+type acCleanupAction int
+
+const (
+	acCleanupSkip acCleanupAction = iota
+	acCleanupDisableAndWait
+	acCleanupWaitOnly
+)
+
+func classifyCacheForTeardown(state string) acCleanupAction {
+	switch strings.ToLower(state) {
+	case acCreating:
+		return acCleanupSkip
+	case acDisabled:
+		return acCleanupWaitOnly
+	default:
+		return acCleanupDisableAndWait
+	}
+}
+
+func shouldDisableStaleCache(state string) bool {
+	switch strings.ToLower(state) {
+	case acReady, acPaused:
+		return true
+	default:
+		return false
+	}
 }
 
 // disableAC disables AnywhereCaches created during test. This is needed because
@@ -681,7 +718,7 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 			Parent: fmt.Sprintf("projects/_/buckets/%s", vr.Pv.Spec.CSI.VolumeHandle),
 		}
 		acIterator := t.storageControlClient.ListAnywhereCaches(ctx, req)
-		disabledAny := false
+		waitForDeletion := false
 		for {
 			cache, err := acIterator.Next()
 			if err == iterator.Done {
@@ -689,23 +726,25 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 			}
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error encountered while listing AnywhereCaches: %v", err)
 
-			if cache.State == acCreating {
+			switch classifyCacheForTeardown(cache.State) {
+			case acCleanupSkip:
 				framework.Logf("Skipping disable for AnywhereCache %s in state %q; will be cleaned up on a future run", cache.Name, cache.State)
-				continue
+			case acCleanupWaitOnly:
+				framework.Logf("AnywhereCache %s is already in state %q; waiting for deletion", cache.Name, cache.State)
+				waitForDeletion = true
+			case acCleanupDisableAndWait:
+				disableReq := &controlpb.DisableAnywhereCacheRequest{
+					Name: cache.Name,
+				}
+				framework.Logf("Disabling AnywhereCache: %s", cache.Name)
+				if _, err = t.storageControlClient.DisableAnywhereCache(ctx, disableReq); err != nil {
+					disableErrors = append(disableErrors, err)
+					continue
+				}
+				waitForDeletion = true
 			}
-
-			disableReq := &controlpb.DisableAnywhereCacheRequest{
-				Name: cache.Name,
-			}
-			framework.Logf("Disabling AnywhereCache: %s", cache.Name)
-			_, err = t.storageControlClient.DisableAnywhereCache(ctx, disableReq)
-			if err != nil {
-				disableErrors = append(disableErrors, err)
-				continue
-			}
-			disabledAny = true
 		}
-		if disabledAny {
+		if waitForDeletion {
 			bucketsNeedingACDeletion = append(bucketsNeedingACDeletion, vr.Pv.Spec.CSI.VolumeHandle)
 		}
 	}
@@ -723,16 +762,19 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 	gomega.Expect(utilerrors.NewAggregate(deletionErrors)).To(gomega.Succeed(), "error(s) encountered while waiting for AnywhereCache deletion")
 }
 
-// cleanupStaleAnywhereCacheBuckets best-effort disables running caches and
-// deletes empty buckets left behind by previous runs whose AnywhereCaches were
-// still in "creating" state at teardown.
+// cleanupStaleAnywhereCacheBuckets best-effort disables running/paused caches
+// and deletes empty flat buckets left behind by previous runs whose
+// AnywhereCaches were still in "creating" state at teardown.
 func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx context.Context) {
 	project := os.Getenv(utils.ProjectEnvVar)
 	if project == "" {
 		framework.Logf("Skipping stale AnywhereCache bucket cleanup: %s env var is empty", utils.ProjectEnvVar)
 		return
 	}
-	gcsClient, err := gostorage.NewClient(ctx)
+	sweepCtx, cancel := context.WithTimeout(ctx, staleACSweepTimeout)
+	defer cancel()
+
+	gcsClient, err := gostorage.NewClient(sweepCtx)
 	if err != nil {
 		framework.Logf("Skipping stale AnywhereCache bucket cleanup: failed to create GCS client: %v", err)
 		return
@@ -740,7 +782,7 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 	defer gcsClient.Close()
 
 	now := time.Now()
-	bktIter := gcsClient.Buckets(ctx, project)
+	bktIter := gcsClient.Buckets(sweepCtx, project)
 	bktIter.Prefix = specs.ProfilesAnywhereCacheBucketPrefix
 	for {
 		attrs, err := bktIter.Next()
@@ -754,9 +796,14 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 		if !isStaleACBucket(attrs.Created, now) {
 			continue
 		}
+		// HNS/ZB buckets need folder deletion and are not created with AnywhereCache.
+		if attrs.HierarchicalNamespace != nil && attrs.HierarchicalNamespace.Enabled {
+			framework.Logf("Skipping HNS bucket %q during stale AnywhereCache cleanup", attrs.Name)
+			continue
+		}
 
 		// Inspect caches on this stale bucket.
-		acIter := t.storageControlClient.ListAnywhereCaches(ctx, &controlpb.ListAnywhereCachesRequest{
+		acIter := t.storageControlClient.ListAnywhereCaches(sweepCtx, &controlpb.ListAnywhereCachesRequest{
 			Parent: fmt.Sprintf("projects/_/buckets/%s", attrs.Name),
 		})
 		cacheCount := 0
@@ -772,9 +819,9 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 				break
 			}
 			cacheCount++
-			if cache.State == acReady {
-				framework.Logf("Disabling stale AnywhereCache %s on bucket %q", cache.Name, attrs.Name)
-				if _, err := t.storageControlClient.DisableAnywhereCache(ctx, &controlpb.DisableAnywhereCacheRequest{Name: cache.Name}); err != nil {
+			if shouldDisableStaleCache(cache.State) {
+				framework.Logf("Disabling stale AnywhereCache %s (state %q) on bucket %q", cache.Name, cache.State, attrs.Name)
+				if _, err := t.storageControlClient.DisableAnywhereCache(sweepCtx, &controlpb.DisableAnywhereCacheRequest{Name: cache.Name}); err != nil {
 					framework.Logf("Failed to disable stale AnywhereCache %s: %v", cache.Name, err)
 				}
 			}
@@ -783,7 +830,7 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 			continue
 		}
 
-		if err := deleteBucketAndObjects(ctx, gcsClient.Bucket(attrs.Name)); err != nil {
+		if err := deleteBucketAndObjects(sweepCtx, gcsClient.Bucket(attrs.Name)); err != nil {
 			framework.Logf("Failed to delete stale bucket %q: %v", attrs.Name, err)
 		} else {
 			framework.Logf("Deleted stale AnywhereCache bucket %q", attrs.Name)
@@ -803,13 +850,19 @@ func deleteBucketAndObjects(ctx context.Context, bkt *gostorage.BucketHandle) er
 			break
 		}
 		if err != nil {
+			if stderrors.Is(err, gostorage.ErrBucketNotExist) {
+				return nil
+			}
 			return fmt.Errorf("listing objects: %w", err)
 		}
-		if err := bkt.Object(attrs.Name).Delete(ctx); err != nil {
+		if err := bkt.Object(attrs.Name).Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrObjectNotExist) {
 			return fmt.Errorf("deleting object %q: %w", attrs.Name, err)
 		}
 	}
-	return bkt.Delete(ctx)
+	if err := bkt.Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrBucketNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (t *gcsFuseCSIProfilesTestSuite) waitForAnywhereCacheDeletion(bucket string, ctx context.Context) error {

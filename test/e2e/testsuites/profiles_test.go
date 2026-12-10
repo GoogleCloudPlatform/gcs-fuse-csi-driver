@@ -28,14 +28,62 @@ func TestIsValidAnywhereCacheState(t *testing.T) {
 		want  bool
 	}{
 		{acCreating, true},
+		{"CREATING", true},
 		{acReady, true},
-		{"disabled", false},
-		{"paused", false},
+		{"RUNNING", true},
+		{acDisabled, false},
+		{"DISABLED", false},
+		{acPaused, false},
 		{"", false},
 	}
 	for _, tc := range cases {
 		if got := isValidAnywhereCacheState(tc.state); got != tc.want {
 			t.Errorf("isValidAnywhereCacheState(%q) = %v, want %v", tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyCacheForTeardown(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		state string
+		want  acCleanupAction
+	}{
+		{acCreating, acCleanupSkip},
+		{"CREATING", acCleanupSkip},
+		{acDisabled, acCleanupWaitOnly},
+		{"DISABLED", acCleanupWaitOnly},
+		{acReady, acCleanupDisableAndWait},
+		{"RUNNING", acCleanupDisableAndWait},
+		{acPaused, acCleanupDisableAndWait},
+		{"PAUSED", acCleanupDisableAndWait},
+	}
+	for _, tc := range cases {
+		if got := classifyCacheForTeardown(tc.state); got != tc.want {
+			t.Errorf("classifyCacheForTeardown(%q) = %v, want %v", tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestShouldDisableStaleCache(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		state string
+		want  bool
+	}{
+		{acReady, true},
+		{"RUNNING", true},
+		{acPaused, true},
+		{"PAUSED", true},
+		{acCreating, false},
+		{"CREATING", false},
+		{acDisabled, false},
+		{"DISABLED", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := shouldDisableStaleCache(tc.state); got != tc.want {
+			t.Errorf("shouldDisableStaleCache(%q) = %v, want %v", tc.state, got, tc.want)
 		}
 	}
 }
