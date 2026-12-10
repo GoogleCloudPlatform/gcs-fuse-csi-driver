@@ -60,17 +60,19 @@ spec:
             - --enable-gcsfuse-kernel-params=true
             - --enable-gcsfuse-profiles=true
             - --enable-gcsfuse-profiles-internal=true
-            - --stream-metrics-export=true
             - --enable-cloud-profiler-for-driver=true
             - --enable-auto-gomemlimit=true
             - --auto-gomemlimit-ratio=0.95
+            - --enable-grpc-by-default=true
+            - --enable-gcsfuse-volume-metrics-schema=true
             - --universe-domain=$(UNIVERSE_DOMAIN)
+            - --kube-api-qps=10
+            - --kube-api-burst=20
           ports:
             - containerPort: 9920
               name: metrics
           resources:
             limits:
-              cpu: 200m
               memory: 200Mi
             requests:
               cpu: 5m
@@ -97,6 +99,10 @@ spec:
                 configMapKeyRef:
                   name: gcsfusecsi-node-config
                   key: universe-domain
+            - name: GOMAXPROCS
+              value: "2"
+            - name: LIBMOUNT_FORCE_MOUNT2
+              value: "always"
           volumeMounts:
             - name: kubelet-pods-dir
               mountPath: /var/lib/kubelet/pods
@@ -112,9 +118,8 @@ spec:
               mountPath: /sys
             - name: host-iproute
               mountPath: /etc/iproute2
-            - name: host-proc-sys-fs-fuse
-              mountPath: /host-proc-sys-fs-fuse
-
+            - name: host-proc-sys-fs
+              mountPath: /host-proc-sys-fs
             - name: tmp
               mountPath: /tmp
         - name: csi-driver-registrar
@@ -132,7 +137,6 @@ spec:
             - "--kubelet-registration-path=$(DRIVER_REG_SOCK_PATH)"
           resources:
             limits:
-              cpu: 50m
               memory: 100Mi
             requests:
               cpu: 10m
@@ -140,6 +144,8 @@ spec:
           env:
             - name: DRIVER_REG_SOCK_PATH
               value: /var/lib/kubelet/plugins/gcsfuse.csi.storage.gke.io/csi.sock
+            - name: GOMAXPROCS
+              value: "2"
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -172,9 +178,9 @@ spec:
           hostPath:
             path: /etc/iproute2
             type: Directory
-        - name: host-proc-sys-fs-fuse
+        - name: host-proc-sys-fs
           hostPath:
-            path: /proc/sys/fs/fuse
+            path: /proc/sys/fs
             type: Directory
         - name: tmp
           emptyDir:

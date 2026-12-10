@@ -47,6 +47,7 @@ type TestParameters struct {
 	// GkeClusterRegion specifies the target GKE cluster region and implicitly sets
 	// Ginkgo's --test-bucket-location to co-locate test GCS buckets with the cluster.
 	GkeClusterRegion    string
+	GkeClusterZone      string
 	GkeClusterVersion   string
 	GkeReleaseChannel   string
 	GkeNodeVersion      string
@@ -112,6 +113,7 @@ const (
 	IsZBEnabledEnvVar                      = "IS_ZB_ENABLED"
 	GCSFusePRNumberEnvVar                  = "GCSFUSE_PR_NUMBER"
 	NodeServiceAccountEnvVar               = "NODE_SERVICE_ACCOUNT"
+	TestWithAnywhereCacheEnvVar            = "TEST_WITH_ANYWHERE_CACHE"
 )
 
 var skipDynamicPVTests = []string{"stable", "sidecar_bucket_access_check", "profiles", "shared-mount"}
@@ -362,6 +364,30 @@ func Handle(testParams *TestParameters) error {
 		}
 	}
 
+	// Creating a real AnywhereCache is slow and expensive, so we only test it on
+	// standard clusters without node version skew that use the HTTP client
+	// protocol. This keeps it to one run per GKE minor version instead of one
+	// per grid configuration. AC is not supported for ZB. This runs after
+	// GkeClusterVersion is resolved so the skew check compares real versions.
+	testWithAnywhereCache := !testParams.EnableZB && !testParams.UseGKEAutopilot && !hasNodeVersionSkew(testParams.GkeClusterVersion, testParams.GkeNodeVersion) && testParams.GcsfuseClientProtocol != "grpc"
+	if err := os.Setenv(TestWithAnywhereCacheEnvVar, strconv.FormatBool(testWithAnywhereCache)); err != nil {
+		return fmt.Errorf("failed to set %s env var: %w", TestWithAnywhereCacheEnvVar, err)
+	}
+
+	testBucketLocation := testParams.GkeClusterRegion
+	if testParams.EnableZB {
+		zones := zbSupportedZones[testParams.GkeClusterRegion]
+		if slices.Contains(zones, testParams.GkeClusterZone) {
+			testBucketLocation = testParams.GkeClusterZone
+		} else if len(zones) > 0 {
+			testBucketLocation = zones[0]
+		} else {
+			fallbackZone := zbSupportedZones["us-central1"][0]
+			klog.Errorf("Region %q has no known ZB-supported zones; falling back to %q for test bucket location", testParams.GkeClusterRegion, fallbackZone)
+			testBucketLocation = fallbackZone
+		}
+	}
+
 	//nolint:gosec
 	cmd := exec.Command("ginkgo", "run", "-v",
 		"--procs", testParams.GinkgoProcs,
@@ -375,7 +401,7 @@ func Handle(testParams *TestParameters) error {
 		"--",
 		"--client-protocol", testParams.GcsfuseClientProtocol,
 		"--provider", "skeleton",
-		"--test-bucket-location", testParams.GkeClusterRegion,
+		"--test-bucket-location", testBucketLocation,
 		fmt.Sprintf("--enable-zb=%s", strconv.FormatBool(testParams.EnableZB)),
 		fmt.Sprintf("--skip-gcp-sa-test=%s", strconv.FormatBool(testParams.GinkgoSkipGcpSaTest)),
 		fmt.Sprintf("--enable-gcsfuse-profiles-test=%s", strconv.FormatBool(testParams.EnableGcsFuseProfiles)),
@@ -453,6 +479,14 @@ func generateTestSkip(testParams *TestParameters) string {
 		}
 
 		skipTests = append(skipTests, "oidc") // OIDC authentication requires non-managed driver features
+
+		// Enable gRPC-by-default tests on managed clusters >= 1.37.3-gke.1082000.
+		supportsEnableGrpcByDefault, _ := ClusterAtLeastMinVersion(testParams.GkeClusterVersion, "" /*master version only*/, enableGrpcByDefaultMinimumVersion)
+		env := envAPIMap[testParams.APIEndpointOverride]
+		// TODO(amacaskill): Remove env check once gRPC by default is fully rolled out in prod.
+		if !supportsEnableGrpcByDefault || env == "prod" || env == "" {
+			skipTests = append(skipTests, "enable-grpc-by-default", "enabled.by.default")
+		}
 
 		supportsKernelReadAhead, _ := ClusterAtLeastMinVersion(testParams.GkeClusterVersion, testParams.GkeNodeVersion, kernelReadAheadMinimumVersion)
 		if !supportsKernelReadAhead {

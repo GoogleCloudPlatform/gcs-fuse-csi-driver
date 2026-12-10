@@ -19,19 +19,25 @@ package driver
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/storage"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/metrics"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
+	"golang.org/x/mod/semver"
 	"golang.org/x/net/context"
+	"golang.org/x/oauth2"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -65,7 +71,49 @@ const (
 	// Thus the full timeout is 7 seconds.
 	forceUnmountRetryTimeout = 7 * time.Second
 	forceUnmountRetrySteps   = 6
+	bucketLocationTimeout    = 10 * time.Second
+	// Machine type prefix for TPU v6e nodes where gRPC-by-default is gated on GKE nodepool version
+	// and hardware GRO/LRO offloads are enabled.
+	tpuV6eMachineTypePrefix = "ct6e-standard-"
+	gkePrereleasePrefix     = "-gke."
+	// Istio's init container that sets up iptables redirection (not injected with Istio CNI), the pod annotations
+	// that exclude outbound traffic from that redirection, and the port DirectPath gRPC needs excluded.
+	istioInitContainerName                 = "istio-init"
+	istioExcludeOutboundPortsAnnotation    = "traffic.sidecar.istio.io/excludeOutboundPorts"
+	istioExcludeOutboundIPRangesAnnotation = "traffic.sidecar.istio.io/excludeOutboundIPRanges"
+	directPathHTTPSPort                    = "443"
 )
+
+// Minimum GKE nodepool versions required to enable gRPC by default on TPU v6e nodes per minor release.
+// These versions map to the first GKE nodepool releases bundling COS >= cos-125-19216-395-138,
+// which includes the Linux kernel HW-GRO header-split fix required for TPU v6e nodes.
+var minGKEVersionByMinorForTPUv6e = map[string]string{
+	"v1.34": "v1.34.9-gke.1287000",
+	"v1.35": "v1.35.6-gke.1258000",
+	"v1.36": "v1.36.0-gke.4681000",
+	"v1.37": "v1.37.1-gke.1552000",
+}
+
+// Outbound IP ranges that a pod must exclude from Istio redirection, in addition to port 443, to keep
+// DirectPath gRPC working when istio-init runs after gke-gcsfuse-sidecar: the GCE metadata server and
+// the DirectPath IPv4 and IPv6 ranges listed in https://cloud.google.com/storage/docs/direct-connectivity.
+// On IPv4-only pods, istio-init does not program ip6tables rules, so only the IPv4 ranges are required.
+var (
+	directPathIPv4ExcludeRanges = []netip.Prefix{
+		netip.MustParsePrefix("169.254.169.254/32"),
+		netip.MustParsePrefix("34.126.0.0/18"),
+	}
+	directPathDualStackExcludeRanges = []netip.Prefix{
+		netip.MustParsePrefix("169.254.169.254/32"),
+		netip.MustParsePrefix("34.126.0.0/18"),
+		netip.MustParsePrefix("2001:4860:8040::/42"),
+	}
+)
+
+// profileMounter is implemented by csi_mounter.Mounter so NodePublishVolume can pass profile info for per-Pod cache splitting.
+type profileMounter interface {
+	MountWithProfile(source, target, fstype string, options []string, profile *profiles.ProfileConfig) error
+}
 
 // nodeServer handles mounting and unmounting of GCS FUSE volumes on a node.
 type nodeServer struct {
@@ -76,8 +124,14 @@ type nodeServer struct {
 	nwMgr                 NetworkManager
 	volumeLocks           *util.VolumeLocks
 	k8sClients            clientset.Interface
-	limiter               rate.Limiter
+	limiter               *rate.Limiter
 	volumeStateStore      *util.VolumeStateStore
+	// Serializes default NIC GRO/LRO offload enablement, preventing concurrent duplicate runs
+	// and latching once EnableHWgroOnDefaultNIC succeeds while allowing retry on transient errors.
+	enableHWgroMu   sync.Mutex
+	enableHWgroDone atomic.Bool
+	// Tracks the background GRO/LRO enablement goroutine for deterministic synchronization in tests.
+	enableHWgroWg sync.WaitGroup
 }
 
 func newNodeServer(driver *GCSDriver, mounter mount.Interface) csi.NodeServer {
@@ -88,7 +142,7 @@ func newNodeServer(driver *GCSDriver, mounter mount.Interface) csi.NodeServer {
 		nwMgr:                 driver.config.NetworkManager,
 		volumeLocks:           util.NewVolumeLocks(),
 		k8sClients:            driver.config.K8sClients,
-		limiter:               *rate.NewLimiter(rate.Every(time.Second), 10),
+		limiter:               rate.NewLimiter(2, 20),
 		volumeStateStore:      util.NewVolumeStateStore(),
 	}
 }
@@ -148,7 +202,7 @@ func (s *nodeServer) NodePublishVolumeForSharedMount(_ context.Context, req *csi
 	defer s.volumeLocks.Release(targetPath)
 
 	// Verify mounter pod exists.
-	mounterPod, err := s.k8sClients.GetPod(mounterPodNamespace, mounterPodName)
+	mounterPod, err := s.k8sClients.GetPodWithFallback(mounterPodNamespace, mounterPodName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, status.Errorf(codes.FailedPrecondition, "failed to get mounter pod: %v", err)
@@ -246,10 +300,24 @@ func (s *nodeServer) NodePublishVolumeForSharedMount(_ context.Context, req *csi
 		})
 
 		s.startGcsFuseKernelParamsMonitoring(stagingPath, emptyDirPath, mounterPodUID, volumeName, mounterPodImage, args.bucketName, vs)
+		if !s.enableHWgroDone.Load() && !args.disableHWGRO && s.driver.config.FeatureOptions != nil &&
+			s.driver.config.FeatureOptions.EnableHWgro && !s.isHWgroDisabledByStorageClass(vc, volumeName) {
+			if node, nodeErr := s.k8sClients.GetNode(s.driver.config.NodeID); nodeErr != nil {
+				klog.Warningf("Failed to get node %q for HW GRO/LRO enablement: %v", s.driver.config.NodeID, nodeErr)
+			} else {
+				s.enableHWgroIfApplicable(node, mounterPodImage, false)
+			}
+		}
 
 		if s.driver.config.MetricsManager != nil && !args.disableMetricsCollection {
+			// Shared mounter pods are node-level system pods managed by the CSI controller rather
+			// than a single workload controller, so ExtractK8sController resolves to ("", "") when enabled.
+			var mounterControllerType, mounterControllerName string
+			if s.driver.config.FeatureOptions != nil && s.driver.config.FeatureOptions.EnableGcsFuseVolumeMetricsSchema {
+				mounterControllerType, mounterControllerName = metrics.ExtractK8sController(mounterPod)
+			}
 			klog.V(4).Infof("NodePublishVolume enabling metrics collector for staging path %q", stagingPath)
-			s.driver.config.MetricsManager.RegisterMetricsCollector(stagingPath, mounterPodNamespace, mounterPodName, args.bucketName, s.driver.config.NodeID, emptyDirPath, mounterPodUID, volumeName)
+			s.driver.config.MetricsManager.RegisterMetricsCollector(stagingPath, mounterPodNamespace, mounterPodName, args.bucketName, s.driver.config.NodeID, emptyDirPath, mounterPodUID, volumeName, mounterControllerType, mounterControllerName)
 		}
 		return
 	}
@@ -291,7 +359,7 @@ func (s *nodeServer) populateDriverFlagsForDefaulting(node *corev1.Node, mounter
 	if node == nil {
 		return fmt.Errorf("node cannot be nil")
 	}
-	if !s.driver.isSidecarVersionSupportedForGivenFeature(mounterImage, MachineTypeAutoConfigSidecarMinVersion) {
+	if !util.IsSidecarVersionSupportedForGivenFeature(mounterImage, MachineTypeAutoConfigSidecarMinVersion, s.driver.config.AssumeGoodSidecarVersion) {
 		return nil
 	}
 
@@ -323,13 +391,8 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return s.NodePublishVolumeForSharedMount(ctx, req)
 	}
 
-	// Rate limit NodePublishVolume calls to avoid kube API throttling for sidecar mode.
-	if err := s.limiter.Wait(ctx); err != nil {
-		return nil, status.Errorf(codes.Aborted, "NodePublishVolume request is aborted due to rate limit: %v", err)
-	}
-
 	// Get the Pod object.
-	pod, err := s.k8sClients.GetPod(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
+	pod, err := s.k8sClients.GetPodWithFallback(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
 	}
@@ -338,6 +401,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 
 	// Recommend VolumeAttributes if the gcsfuse profiles feature is enabled.
 	profilesEnabled := s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled
+	profilesV2Enabled := profilesEnabled && s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2
 	var profile *profiles.ProfileConfig
 	if profilesEnabled {
 		klog.V(4).Infof("NodePublishVolume gcsfuse profiles feature is enabled for pod %s/%s", pod.Namespace, pod.Name)
@@ -349,6 +413,9 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 			NodeName:            s.driver.config.NodeID,
 			IsInitContainer:     isInitContainer,
 			Pod:                 pod,
+			EnableProfilesV2:    profilesV2Enabled,
+			VolumeContext:       vc,
+			IsEphemeral:         vc[VolumeContextKeyEphemeral] == util.TrueStr,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to build profile config: %w", err)
@@ -376,6 +443,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	defer s.volumeLocks.Release(targetPath)
 
+	// Rate limit NodePublishVolume calls to avoid kube API throttling for sidecar mode.
+	// Applied after GetPodWithFallback, argument validation, and target-path lock acquisition so
+	// early failures and duplicate in-flight requests do not drain rate-limiter tokens.
+	if err := s.limiter.Wait(ctx); err != nil {
+		return nil, status.Errorf(codes.Aborted, "NodePublishVolume request is aborted due to rate limit: %v", err)
+	}
+
 	// Use target path as an volume identifier because it corresponds to Pods and volumes.
 	// Pods may belong to different namespaces and would need their own bucket access check.
 	// We initialize volumeState if bucket name is NOT "_", I.e. It's not a dynamic mount.
@@ -401,11 +475,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 			}
 			defer storageService.Close()
 
-			if exist, err := storageService.CheckBucketExists(ctx, &storage.ServiceBucket{Name: args.bucketName}); !exist {
+			locationType, err := storageService.BucketLocationType(ctx, &storage.ServiceBucket{Name: args.bucketName})
+			if err != nil {
 				return nil, status.Errorf(storage.ParseErrCode(err), "failed to get GCS bucket %q: %v", args.bucketName, err)
 			}
 
 			vs.BucketAccessCheckPassed = true
+			vs.BucketLocationType = locationType
 		}
 	}
 
@@ -441,18 +517,30 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, true)
 	if err != nil {
+		if util.IsSymlinkError(err) {
+			return nil, status.Errorf(codes.PermissionDenied, "refusing to publish volume with symlink in emptyDir path %q: %v", targetPath, err)
+		}
 		klog.Warningf("Failed to prepare empty dir from target path %q: %v.", targetPath, err)
 	}
 	if s.driver.config.MetricsManager != nil && !args.disableMetricsCollection {
-		gcsFuseVolumeCount, err := s.countGcsFuseVolumes(pod)
+		schemaEnabled := s.driver.config.FeatureOptions != nil && s.driver.config.FeatureOptions.EnableGcsFuseVolumeMetricsSchema
+		var gcsFuseVolumeCount int
+		var countErr error
+		if !schemaEnabled {
+			gcsFuseVolumeCount, countErr = s.countGcsFuseVolumes(pod)
+		}
 
-		if err != nil {
-			klog.Errorf("Metrics collection is disabled for Pod %s/%s as counting the number of GCS FUSE volumes failed with error: %v", pod.Namespace, pod.Name, err)
-		} else if gcsFuseVolumeCount > maxGCSFuseVolumesForMetrics {
+		if !schemaEnabled && countErr != nil {
+			klog.Errorf("Metrics collection is disabled for Pod %s/%s as counting the number of GCS FUSE volumes failed with error: %v", pod.Namespace, pod.Name, countErr)
+		} else if !schemaEnabled && gcsFuseVolumeCount > maxGCSFuseVolumesForMetrics {
 			klog.Warningf("Metrics collection is disabled for Pod %s/%s as the number of GCS FUSE volumes is %d, which is greater than the limit of %d.", pod.Namespace, pod.Name, gcsFuseVolumeCount, maxGCSFuseVolumesForMetrics)
 		} else if podUID != "" && volumeName != "" && emptyDirBasePath != "" {
+			var controllerType, controllerName string
+			if schemaEnabled {
+				controllerType, controllerName = metrics.ExtractK8sController(pod)
+			}
 			klog.V(4).Infof("NodePublishVolume enabling metrics collector for target path %q", targetPath)
-			s.driver.config.MetricsManager.RegisterMetricsCollector(targetPath, pod.Namespace, pod.Name, args.bucketName, s.driver.config.NodeID, emptyDirBasePath, podUID, volumeName)
+			s.driver.config.MetricsManager.RegisterMetricsCollector(targetPath, pod.Namespace, pod.Name, args.bucketName, s.driver.config.NodeID, emptyDirBasePath, podUID, volumeName, controllerType, controllerName)
 		}
 	}
 
@@ -461,7 +549,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// notify the sidecar container to exit.
 	if !isInitContainer {
 		if err := putExitFile(pod, targetPath); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 		}
 	}
 
@@ -504,6 +592,7 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		if podUID != "" && volumeName != "" && emptyDirBasePath != "" {
 			s.startGcsFuseKernelParamsMonitoring(targetPath, emptyDirBasePath, podUID, volumeName, gcsFuseSidecarImage, args.bucketName, vs)
 		}
+		s.enableHWgroIfApplicable(node, gcsFuseSidecarImage, args.disableHWGRO)
 
 		klog.V(4).Infof("NodePublishVolume succeeded on volume %q to target path %q, mount already exists.", args.bucketName, targetPath)
 
@@ -513,12 +602,12 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	// Only pass mountOptions flags for defaulting if mounter pod container is managed and satisfies min version requirement
 	if emptyDirBasePath != "" {
 		if err := s.populateDriverFlagsForDefaulting(node, gcsFuseSidecarImage, filepath.Dir(emptyDirBasePath)); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 		}
 	}
 
 	// Unlike other features, we'll assume multi NIC can be used unless we know for certain we have a version mismatch.
-	canUseMultiNIC := !isManagedSidecarImage(gcsFuseSidecarImage) || s.driver.isSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, MultiNICMinVersion)
+	canUseMultiNIC := !util.IsManagedSidecarImage(gcsFuseSidecarImage) || util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, MultiNICMinVersion, s.driver.config.AssumeGoodSidecarVersion)
 	if err := s.setupMultiNIC(&args, pod, canUseMultiNIC); err != nil {
 		return nil, err
 	}
@@ -529,6 +618,18 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 
 	if profilesEnabled && profile != nil {
+		if args.bucketName != "_" && profile.NeedsBucketLocationType(args.fuseMountOptions) {
+			if vs != nil && vs.BucketLocationType != "" {
+				profile.SetBucketLocationType(vs.BucketLocationType)
+			} else if locationType, err := s.bucketLocationType(ctx, pod, vc, &args, profile.MergeSCMountOptionsOnMissingKeys(args.fuseMountOptions), storageEndpoint); err != nil {
+				klog.Warningf("Failed to get bucket location type for bucket %q and Pod %s/%s: %v", args.bucketName, pod.Namespace, pod.Name, err)
+			} else {
+				profile.SetBucketLocationType(locationType)
+				if vs != nil {
+					vs.BucketLocationType = locationType
+				}
+			}
+		}
 		// Merge the recommended mount options with user's mount options if the profiles feature
 		// is enabled. This operation respects the user's mount options if they are duplicated.
 		args.fuseMountOptions, err = profile.MergeRecommendedMountOptionsOnMissingKeys(args.fuseMountOptions)
@@ -536,6 +637,8 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 			return nil, fmt.Errorf("failed to recommend mount options: %w", err)
 		}
 	}
+
+	args.fuseMountOptions = s.appendGrpcByDefaultOptions(pod, node, gcsFuseSidecarImage, args.fuseMountOptions)
 
 	// Pass kernel params file flag to GCSFuse iff GCSFuse Kernel Params feature is supported.
 	if s.isGcsFuseKernelParamsFeatureSupported(gcsFuseSidecarImage, args.bucketName) {
@@ -547,14 +650,22 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	args.fuseMountOptions = removeDisallowedMountOptions(args.fuseMountOptions, disallowedFlags)
 
 	// Pass the universe-aware storage endpoint if the sidecar version supports it.
-	if s.driver.isSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, StorageEndpointInternalMinVersion) {
+	if util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, StorageEndpointInternalMinVersion, s.driver.config.AssumeGoodSidecarVersion) {
 		args.fuseMountOptions = overrideStorageEndpointInternal(args.fuseMountOptions, storageEndpoint)
 	}
 
-	// Start to mount
-	if err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
+	// Start to mount. Pass both LSSD volumes and LSSD override volumes so other volumes in the same Pod can subtract the overrides from the LSSD budget.
+	if pm, ok := s.mounter.(profileMounter); ok && profilesV2Enabled && (profile.LSSDFileCacheEnabled() || profile.LSSDFileCacheOverrideBytes() != 0) {
+		err = pm.MountWithProfile(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions, profile)
+	} else {
+		err = s.mounter.Mount(args.bucketName, targetPath, FuseMountType, args.fuseMountOptions)
 	}
+	if err != nil {
+		return nil, status.Errorf(symlinkOrInternalCode(err), "failed to mount volume %q to target path %q: %v", args.bucketName, targetPath, err)
+	}
+
+	// Enable default NIC GRO/LRO offloads on TPU v6e nodes after a successful mount.
+	s.enableHWgroIfApplicable(node, gcsFuseSidecarImage, args.disableHWGRO)
 
 	// Start monitoring goroutine for new mounts.
 	if podUID != "" && volumeName != "" && emptyDirBasePath != "" {
@@ -588,7 +699,7 @@ func (s *nodeServer) isGcsFuseKernelParamsFeatureSupported(gcsFuseContainerImage
 	return bucketName != "_" &&
 		s.driver.config.FeatureOptions != nil &&
 		s.driver.config.FeatureOptions.EnableGCSFuseKernelParams &&
-		s.driver.isSidecarVersionSupportedForGivenFeature(gcsFuseContainerImage, GCSFuseKernelParamsMinVersion)
+		util.IsSidecarVersionSupportedForGivenFeature(gcsFuseContainerImage, GCSFuseKernelParamsMinVersion, s.driver.config.AssumeGoodSidecarVersion)
 }
 
 func (s *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
@@ -760,6 +871,52 @@ func (s *nodeServer) prepareStorageService(ctx context.Context, vc map[string]st
 	return storageService, nil
 }
 
+// bucketLocationType looks up the bucket's location type without initial token polling.
+func (s *nodeServer) bucketLocationType(ctx context.Context, pod *corev1.Pod, vc map[string]string, args *requestArgs, mountOptions []string, storageEndpoint string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, bucketLocationTimeout)
+	defer cancel()
+	withoutAuth := isAnonymousAccess(mountOptions)
+	var ts oauth2.TokenSource
+	if !withoutAuth {
+		ts = s.bucketLocationTokenSource(pod, vc, args)
+	}
+	storageService, err := s.storageServiceManager.SetupStorageControlService(ctx, ts, storageEndpoint, withoutAuth)
+	if err != nil {
+		return "", err
+	}
+	defer storageService.Close()
+	return storageService.BucketLocationType(ctx, &storage.ServiceBucket{
+		Name:   args.bucketName,
+		Prefix: onlyDirPrefix(mountOptions),
+	})
+}
+
+// bucketLocationTokenSource returns the Pod KSA token source, or nil to use default credentials
+// when Workload Identity is not used for the Pod.
+func (s *nodeServer) bucketLocationTokenSource(pod *corev1.Pod, vc map[string]string, args *requestArgs) oauth2.TokenSource {
+	if s.driver.config.TokenManager == nil || s.driver.config.TokenManager.GetIdentityPool() == "" || s.driver.config.TokenManager.GetIdentityProvider() == "" {
+		return nil
+	}
+	userSpecifiedIDP := args.userSpecifiedIdentityProvider
+	if userSpecifiedIDP == "" {
+		userSpecifiedIDP = vc[util.TokenServerIdentityProviderConst]
+	}
+	audience := ""
+	if pod != nil && pod.Spec.HostNetwork {
+		if !s.shouldPopulateIdentityProvider(pod, args.optInHostnetworkKSA, userSpecifiedIDP != "") {
+			return nil
+		}
+		if userSpecifiedIDP != "" {
+			if util.IsGKEIdentityProvider(userSpecifiedIDP) {
+				audience = fmt.Sprintf("identitynamespace:%s:%s", s.driver.config.TokenManager.GetIdentityPool(), userSpecifiedIDP)
+			} else {
+				audience = userSpecifiedIDP
+			}
+		}
+	}
+	return s.driver.config.TokenManager.GetTokenSourceFromK8sServiceAccount(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyServiceAccountName], vc[VolumeContextKeyServiceAccountToken], audience, false)
+}
+
 func (s *nodeServer) shouldPopulateIdentityProvider(pod *corev1.Pod, optInHnwKSA bool, userInput bool) bool {
 	if !optInHnwKSA {
 		return false
@@ -783,14 +940,14 @@ func (s *nodeServer) shouldPopulateIdentityProvider(pod *corev1.Pod, optInHnwKSA
 
 	for _, container := range pod.Spec.InitContainers {
 		if container.Name == webhook.GcsFuseSidecarName {
-			sidecarVersionSupported = s.driver.isSidecarVersionSupportedForGivenFeature(container.Image, TokenServerSidecarMinVersion)
+			sidecarVersionSupported = util.IsSidecarVersionSupportedForGivenFeature(container.Image, TokenServerSidecarMinVersion, s.driver.config.AssumeGoodSidecarVersion)
 
 			break
 		}
 	}
 	for _, container := range pod.Spec.Containers {
 		if strings.HasPrefix(container.Name, util.MounterPodNamePrefix) {
-			sidecarVersionSupported = s.driver.isSidecarVersionSupportedForGivenFeature(container.Image, TokenServerSidecarMinVersion)
+			sidecarVersionSupported = util.IsSidecarVersionSupportedForGivenFeature(container.Image, TokenServerSidecarMinVersion, s.driver.config.AssumeGoodSidecarVersion)
 
 			break
 		}
@@ -805,7 +962,7 @@ func (s *nodeServer) populateTokenAndBucketAccessCheckOptions(pod *corev1.Pod, i
 	sidecarCheckVal := getInternalMountOptionValue(args.fuseMountOptions, util.EnableSidecarBucketAccessCheckConst)
 	userExplicitlyEnabled := sidecarCheckVal == util.TrueStr
 	userExplicitlyDisabled := sidecarCheckVal == util.FalseStr
-	enableBucketAccessCheckForVersion := s.driver.isSidecarVersionSupportedForGivenFeature(image, SidecarBucketAccessCheckMinVersion) &&
+	enableBucketAccessCheckForVersion := util.IsSidecarVersionSupportedForGivenFeature(image, SidecarBucketAccessCheckMinVersion, s.driver.config.AssumeGoodSidecarVersion) &&
 		(userExplicitlyEnabled || (s.driver.config.EnableSidecarBucketAccessCheck && !userExplicitlyDisabled))
 	identityProvider := ""
 	userSpecifiedIDP := args.userSpecifiedIdentityProvider
@@ -843,7 +1000,7 @@ func (s *nodeServer) populateTokenAndBucketAccessCheckOptions(pod *corev1.Pod, i
 // appendCloudProfilerOptions evaluates and appends enable-cloud-profiler-for-sidecar, pod-name, and pod-uid
 // mount options if enabled in driver options and supported by the container image.
 func (s *nodeServer) appendCloudProfilerOptions(mounterImage string, enableCloudProfiler bool, podName string, podUID string, mountOptions []string) []string {
-	if !enableCloudProfiler || !s.driver.isSidecarVersionSupportedForGivenFeature(mounterImage, SidecarCloudProfilerMinVersion) {
+	if !enableCloudProfiler || !util.IsSidecarVersionSupportedForGivenFeature(mounterImage, SidecarCloudProfilerMinVersion, s.driver.config.AssumeGoodSidecarVersion) {
 		return mountOptions
 	}
 	if podName == "" {
@@ -881,7 +1038,7 @@ func (s *nodeServer) appendAutoGoMemLimitOptions(mounterImage string, mountOptio
 	// We evaluate the ratio independently so users who manually opt-in via
 	// mountOptions without specifying a ratio still receive the driver's
 	// default.
-	if s.driver.isSidecarVersionSupportedForGivenFeature(mounterImage, SidecarAutoGoMemLimitMinVersion) {
+	if util.IsSidecarVersionSupportedForGivenFeature(mounterImage, SidecarAutoGoMemLimitMinVersion, s.driver.config.AssumeGoodSidecarVersion) {
 		var extraOpts []string
 		enableAutoGoMemLimit := s.driver.config.FeatureOptions != nil && s.driver.config.FeatureOptions.GoMemLimitOptions != nil && s.driver.config.FeatureOptions.GoMemLimitOptions.EnableAutoGoMemLimit
 		if enableAutoGoMemLimit && !userProvidedAutoMemLimit {
@@ -900,6 +1057,217 @@ func (s *nodeServer) appendAutoGoMemLimitOptions(mounterImage string, mountOptio
 		}
 	}
 	return mountOptions
+}
+
+// appendGrpcByDefaultOptions evaluates and appends the enable-grpc-by-default
+// mount option when supported by the sidecar container image, unless already
+// specified in mountOptions:
+//   - If the node does not support gRPC by default (e.g., TPU v6e node running an
+//     unsupported GKE nodepool version, or missing machine-type label), or if the pod
+//     runs non-native Istio (istio-init after gke-gcsfuse-sidecar) without the required
+//     DirectPath outbound exclusions, it appends enable-grpc-by-default=false so GCSFuse
+//     uses HTTP/1.
+//   - If EnableGrpcByDefault is true in driver options (e.g., new GKE clusters),
+//     it appends enable-grpc-by-default=true so GCSFuse uses gRPC across all VM types.
+//   - Otherwise (existing or OSS cluster with EnableGrpcByDefault=false on a supported node
+//     and pod), it returns mount options unmodified so GCSFuse applies its machine-type
+//     optimization.
+func (s *nodeServer) appendGrpcByDefaultOptions(pod *corev1.Pod, node *corev1.Node, mounterImage string, mountOptions []string) []string {
+	if s.driver.config.FeatureOptions == nil ||
+		!util.IsSidecarVersionSupportedForGivenFeature(mounterImage, SidecarGrpcByDefaultMinVersion, s.driver.config.AssumeGoodSidecarVersion) {
+		return mountOptions
+	}
+	for _, opt := range mountOptions {
+		if opt == util.EnableGrpcByDefaultConst || strings.HasPrefix(opt, util.EnableGrpcByDefaultConst+"=") {
+			return mountOptions
+		}
+	}
+	// Unsupported ct6e-* node (or missing machine-type label) or non-native Istio pod missing DirectPath exclusions
+	// on any cluster (new, existing, or OSS) -> pass enable-grpc-by-default=false
+	if !s.isNodeSupportedForGrpcByDefault(node) || !isPodSupportedForGrpcByDefault(pod, node) {
+		return joinMountOptions(mountOptions, []string{util.EnableGrpcByDefaultConst + "=false"})
+	}
+	// Supported node and pod on a new cluster (--enable-grpc-by-default=true) -> pass enable-grpc-by-default=true
+	if s.driver.config.FeatureOptions.EnableGrpcByDefault {
+		return joinMountOptions(mountOptions, []string{util.EnableGrpcByDefaultConst + "=true"})
+	}
+	// Supported node and pod on an existing or OSS cluster (--enable-grpc-by-default=false) -> leave unset so GCSFuse runs machine optimization
+	return mountOptions
+}
+
+// isPodSupportedForGrpcByDefault returns false if istio-init runs after gke-gcsfuse-sidecar in the pod's
+// init containers (Istio with neither native sidecars nor Istio CNI) and the pod does not exclude port 443
+// and the applicable DirectPath IP ranges (exact or wider containing CIDRs) from Istio redirection. In that
+// order gcsfuse verifies DirectPath before istio-init installs its iptables rules, so DirectPath traffic is
+// only intercepted after the mount has succeeded. On IPv4-only pods, istio-init installs no ip6tables rules,
+// so only the IPv4 ranges are required; otherwise (dual-stack, IPv6, host-network, or unknown node CIDRs)
+// it fails closed and requires the IPv6 range as well. It also fails closed (returns false) if the pod is nil.
+func isPodSupportedForGrpcByDefault(pod *corev1.Pod, node *corev1.Node) bool {
+	if pod == nil {
+		return false
+	}
+	sidecarIdx := -1
+	istioInitIdx := -1
+	for i, c := range pod.Spec.InitContainers {
+		switch c.Name {
+		case webhook.GcsFuseSidecarName:
+			sidecarIdx = i
+		case istioInitContainerName:
+			istioInitIdx = i
+		}
+	}
+	// The exclusions only matter if both are init containers and istio-init runs after gke-gcsfuse-sidecar.
+	if sidecarIdx < 0 || istioInitIdx < sidecarIdx {
+		return true
+	}
+
+	requiredRanges := directPathDualStackExcludeRanges
+	if isIPv4OnlyPod(pod, node) {
+		requiredRanges = directPathIPv4ExcludeRanges
+	}
+
+	if excludesDirectPathHTTPSPort(pod.Annotations[istioExcludeOutboundPortsAnnotation]) &&
+		excludesAllCIDRs(pod.Annotations[istioExcludeOutboundIPRangesAnnotation], requiredRanges) {
+		return true
+	}
+
+	klog.Warningf("Disabling enable-grpc-by-default for pod %s/%s: %s runs after %s and the pod does not set %s containing %q and %s covering %v",
+		pod.Namespace, pod.Name, istioInitContainerName, webhook.GcsFuseSidecarName,
+		istioExcludeOutboundPortsAnnotation, directPathHTTPSPort,
+		istioExcludeOutboundIPRangesAnnotation, requiredRanges)
+	return false
+}
+
+// isIPv4OnlyPod reports whether pod can only receive IPv4 pod addresses, in which case istio-init leaves
+// ENABLE_INBOUND_IPV6=false and installs no ip6tables rules. It fails closed (returns false) for host-network
+// pods or when the node's pod CIDRs are unavailable or unparseable.
+//
+// The answer is inferred from the node's pod CIDRs, because the pod has no IP addresses yet when its volumes
+// are mounted. That matches GKE's default networking. A CNI with its own IPAM that hands out IPv6 pod addresses
+// while the node lists only IPv4 pod CIDRs is not detected, and the IPv6 range is then not required for the pod.
+func isIPv4OnlyPod(pod *corev1.Pod, node *corev1.Node) bool {
+	if pod == nil || pod.Spec.HostNetwork || node == nil {
+		return false
+	}
+	cidrs := node.Spec.PodCIDRs
+	if len(cidrs) == 0 && node.Spec.PodCIDR != "" {
+		cidrs = []string{node.Spec.PodCIDR}
+	}
+	if len(cidrs) == 0 {
+		return false
+	}
+	for _, cidr := range cidrs {
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil || !p.Addr().Is4() {
+			return false
+		}
+	}
+
+	return true
+}
+
+// excludesDirectPathHTTPSPort reports whether the comma-separated port list contains port 443.
+func excludesDirectPathHTTPSPort(ports string) bool {
+	if ports == "" {
+		return false
+	}
+	for _, entry := range strings.Split(ports, ",") {
+		if strings.TrimSpace(entry) == directPathHTTPSPort {
+			return true
+		}
+	}
+
+	return false
+}
+
+// excludesAllCIDRs reports whether every prefix in required is covered by at least one valid CIDR
+// in the comma-separated list (an exact match or a wider containing prefix).
+func excludesAllCIDRs(cidrList string, required []netip.Prefix) bool {
+	if cidrList == "" {
+		return len(required) == 0
+	}
+	parts := strings.Split(cidrList, ",")
+	excluded := make([]netip.Prefix, 0, len(parts))
+	for _, entry := range parts {
+		p, err := netip.ParsePrefix(strings.TrimSpace(entry))
+		if err != nil {
+			continue
+		}
+		excluded = append(excluded, p)
+	}
+	for _, want := range required {
+		if !cidrSliceCovers(excluded, want) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func cidrSliceCovers(excluded []netip.Prefix, want netip.Prefix) bool {
+	for _, p := range excluded {
+		if p.Bits() <= want.Bits() && p.Contains(want.Addr()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isNodeSupportedForGrpcByDefault checks if the node's machine type and GKE nodepool version
+// support gRPC by default. It fails closed (returns false) if the node is nil or if the node's
+// machine-type label ("node.kubernetes.io/instance-type") is missing or empty. On TPU v6e nodes
+// (machine type prefix "ct6e-standard-"), it checks that the GKE nodepool version meets the
+// minimum supported version per minor release.
+func (s *nodeServer) isNodeSupportedForGrpcByDefault(node *corev1.Node) bool {
+	if node == nil {
+		return false
+	}
+	machineType := node.Labels[clientset.MachineTypeKey]
+	if machineType == "" {
+		klog.Warningf("Disabling enable-grpc-by-default on node %q: missing %q label", node.Name, clientset.MachineTypeKey)
+		return false
+	}
+	// Non-TPU v6e machine types do not require a minimum GKE nodepool version check because
+	// the gRPC CPU performance regression is specific to TPU v6e's CPU architecture, and the
+	// HW-GRO mitigation (which requires COS >= cos-125-19216-395-138 to avoid a kernel bug)
+	// is only enabled on TPU v6e nodes.
+	if !strings.HasPrefix(machineType, tpuV6eMachineTypePrefix) {
+		return true
+	}
+
+	kubeletVersion := node.Status.NodeInfo.KubeletVersion
+	if !isGKENodePoolVersionSupportedForTPUv6e(kubeletVersion) {
+		klog.Infof("Disabling enable-grpc-by-default on node %q (machine type %q): GKE nodepool version %q does not meet minimum required version", node.Name, machineType, kubeletVersion)
+		return false
+	}
+	return true
+}
+
+// isGKENodePoolVersionSupportedForTPUv6e returns true if the given kubeletVersion is a valid GKE
+// version (carrying a "-gke." prerelease suffix) that meets the minimum GKE nodepool version
+// required to enable gRPC by default on TPU v6e nodes:
+//   - 1.34: >= 1.34.9-gke.1287000
+//   - 1.35: >= 1.35.6-gke.1258000
+//   - 1.36: >= 1.36.0-gke.4681000
+//   - 1.37: >= 1.37.1-gke.1552000
+//   - 1.38+: all GKE versions supported
+func isGKENodePoolVersionSupportedForTPUv6e(kubeletVersion string) bool {
+	v := strings.TrimSpace(kubeletVersion)
+	if v == "" {
+		return false
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if !semver.IsValid(v) || !strings.HasPrefix(semver.Prerelease(v), gkePrereleasePrefix) {
+		return false
+	}
+	majorMinor := semver.MajorMinor(v)
+	if minVer, ok := minGKEVersionByMinorForTPUv6e[majorMinor]; ok {
+		return semver.Compare(v, minVer) >= 0
+	}
+	return semver.Compare(majorMinor, "v1.38") >= 0
 }
 
 func gcsFuseSidecarContainerImage(pod *corev1.Pod) string {
@@ -1027,7 +1395,7 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 	klog.Infof("Executing NodeStageVolume. Mounter pod: %s/%s, node: %q, volume: %q, staging path: %q", podNamespace, podName, s.driver.config.NodeID, req.GetVolumeId(), stagingPath)
 
 	// Verify mounter pod exists.
-	pod, err := s.k8sClients.GetPod(podNamespace, podName)
+	pod, err := s.k8sClients.GetPodWithFallback(podNamespace, podName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, status.Errorf(codes.FailedPrecondition, "mounter pod %s/%s expected to exist but was not found", podNamespace, podName)
@@ -1110,12 +1478,15 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 	}
 
 	if mounted {
+		s.enableHWgroIfApplicable(node, podImage, args.disableHWGRO)
 		klog.Infof("NodeStageVolume succeeded on staging path %q for volume %q, mount already exists.", stagingPath, req.GetVolumeId())
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
+	args.fuseMountOptions = s.appendGrpcByDefaultOptions(pod, node, podImage, args.fuseMountOptions)
+
 	// Unlike other features, we'll assume multi NIC can be used unless we know for certain we have a version mismatch.
-	canUseMultiNIC := !isManagedSidecarImage(podImage) || s.driver.isSidecarVersionSupportedForGivenFeature(podImage, MultiNICMinVersion)
+	canUseMultiNIC := !util.IsManagedSidecarImage(podImage) || util.IsSidecarVersionSupportedForGivenFeature(podImage, MultiNICMinVersion, s.driver.config.AssumeGoodSidecarVersion)
 	if err := s.setupMultiNIC(&args, pod, canUseMultiNIC); err != nil {
 		return nil, err
 	}
@@ -1136,7 +1507,7 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 
 	// Only pass mountOptions flags for defaulting if mounter pod container is managed and satisfies min version requirement
 	if err := s.populateDriverFlagsForDefaulting(node, podImage, emptyDirBasePath); err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(symlinkOrInternalCode(err), err.Error())
 	}
 
 	// Wait for the mounter pod grpc server to be ready.
@@ -1190,6 +1561,9 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 		return nil, err
 	}
 
+	// Enable default NIC GRO/LRO offloads on TPU v6e nodes after a successful shared mount.
+	s.enableHWgroIfApplicable(node, podImage, args.disableHWGRO)
+
 	util.ApplySysfsConfig(stagingPath, sysfsBDI, args.fuseMountOptions, logPrefix)
 
 	klog.Infof("Mounter pod %s/%s is running and staging path %s is mounted", podNamespace, podName, stagingPath)
@@ -1222,7 +1596,7 @@ func (s *nodeServer) mountToNode(ctx context.Context, podUID, stagingPath, volum
 
 	// Clear stale files from a previous mount attempt.
 	if err := util.CheckAndDeleteStaleFile(emptyDirBasePath, util.ErrorFileName); err != nil {
-		return status.Errorf(codes.Internal, "failed to check and delete stale error file: %v", err)
+		return status.Errorf(symlinkOrInternalCode(err), "failed to check and delete stale error file: %v", err)
 	}
 	// Clear stale symlink from a previous mount attempt. os.Remove operates on symlinks, so it will not remove the target file if the symlink is stale.
 	if err := os.Remove(symlink); err != nil && !os.IsNotExist(err) {
@@ -1356,4 +1730,100 @@ func (s *nodeServer) checkWINodeLabel(node *corev1.Node, isHostNetwork bool) err
 	}
 
 	return nil
+}
+
+// isHWgroDisabledByStorageClass checks whether disableHWGRO is set to true in the volume's
+// StorageClass parameters when GCSFuse profiles is enabled and disableHWGRO is not already
+// explicitly specified in the volume context. It resolves the StorageClass (from
+// gke-gcsfuse/storage-class-name in the volume context first when profiles v2 is enabled, otherwise
+// pv.Spec.StorageClassName) without validating PV scanner annotations so shared-mount
+// publishes and periodic republishes cannot fail on profile scanner checks.
+func (s *nodeServer) isHWgroDisabledByStorageClass(vc map[string]string, defaultPVName string) bool {
+	if s.k8sClients == nil || s.driver.config.FeatureOptions == nil ||
+		s.driver.config.FeatureOptions.FeatureGCSFuseProfiles == nil ||
+		!s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled {
+		return false
+	}
+	for k := range vc {
+		if strings.EqualFold(k, VolumeContextKeyDisableHWGRO) {
+			return false
+		}
+	}
+	var scName string
+	if s.driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 {
+		scName = strings.TrimSpace(vc[webhook.GcsfuseStorageClassNameVolumeAttribute])
+	}
+	if scName == "" {
+		pvName := vc[util.VolumeContextKeyPVName]
+		if pvName == "" {
+			pvName = defaultPVName
+		}
+		if pvName == "" {
+			return false
+		}
+		pv, err := s.k8sClients.GetPV(pvName)
+		if err != nil || pv == nil || pv.Spec.StorageClassName == "" {
+			if err != nil && !apierrors.IsNotFound(err) {
+				klog.Warningf("Failed to get PV %q for HW GRO/LRO StorageClass check: %v", pvName, err)
+			}
+			return false
+		}
+		scName = pv.Spec.StorageClassName
+	}
+	sc, err := s.k8sClients.GetSC(scName)
+	if err != nil || sc == nil {
+		if err != nil && !apierrors.IsNotFound(err) {
+			klog.Warningf("Failed to get StorageClass %q for HW GRO/LRO check: %v", scName, err)
+		}
+		return false
+	}
+	for k, v := range sc.Parameters {
+		if strings.EqualFold(k, VolumeContextKeyDisableHWGRO) {
+			disabled, parseErr := strconv.ParseBool(v)
+			if parseErr != nil {
+				klog.Warningf("Ignoring invalid %s value %q in StorageClass %q: %v", VolumeContextKeyDisableHWGRO, v, sc.Name, parseErr)
+				return false
+			}
+			return disabled
+		}
+	}
+	return false
+}
+
+// enableHWgroIfApplicable enables hardware GRO (rx-gro-hw) and Large Receive Offload (rx-lro)
+// on the node's COS default NIC (eth0) when --enable-hw-gro is enabled, disableHWGRO is false,
+// the sidecar/mounter image supports gRPC by default, and the node is a TPU v6e (ct6e-standard-*)
+// machine running a supported GKE nodepool version (regardless of whether --enable-grpc-by-default
+// is true or false, since GCSFuse 4.0+ uses gRPC on supported TPU v6e nodes even when the flag is unset).
+func (s *nodeServer) enableHWgroIfApplicable(node *corev1.Node, mounterImage string, disableHWGRO bool) {
+	if disableHWGRO || s.enableHWgroDone.Load() || s.nwMgr == nil ||
+		s.driver.config.FeatureOptions == nil ||
+		!util.IsSidecarVersionSupportedForGivenFeature(mounterImage, SidecarGrpcByDefaultMinVersion, s.driver.config.AssumeGoodSidecarVersion) ||
+		!s.isNodeSupportedForGrpcByDefault(node) ||
+		!s.driver.config.FeatureOptions.EnableHWgro ||
+		!strings.HasPrefix(node.Labels[clientset.MachineTypeKey], tpuV6eMachineTypePrefix) {
+		return
+	}
+
+	// NIC offload tuning is host-wide and best-effort: run it in a background
+	// goroutine so that volume mounts are never blocked if SIOCETHTOOL ioctls
+	// contend on the kernel's global rtnl_lock or stall during NIC reconfiguration.
+	if !s.enableHWgroMu.TryLock() {
+		return
+	}
+	if s.enableHWgroDone.Load() {
+		s.enableHWgroMu.Unlock()
+		return
+	}
+
+	s.enableHWgroWg.Add(1)
+	go func() {
+		defer s.enableHWgroWg.Done()
+		defer s.enableHWgroMu.Unlock()
+		if err := s.nwMgr.EnableHWgroOnDefaultNIC(); err != nil {
+			klog.Errorf("Failed to enable rx-gro-hw and rx-lro on default NIC for node %q: %v", node.Name, err)
+			return
+		}
+		s.enableHWgroDone.Store(true)
+	}()
 }

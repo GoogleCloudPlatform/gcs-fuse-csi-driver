@@ -19,19 +19,27 @@ package testsuites
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"local/test/e2e/specs"
 	"local/test/e2e/utils"
 
+	"github.com/google/uuid"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
+	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	dto "github.com/prometheus/client_model/go"
 	cloudprofiler "google.golang.org/api/cloudprofiler/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,7 +60,39 @@ const (
 	sidecarMountPath = "/mnt/sidecar"
 	sharedVolName    = "shared-gcs-vol"
 	sharedMountPath  = "/mnt/shared"
+
+	// This test is to ensure profiles feature is applied to the mounter pod, we override the scan so the recommendation
+	// is deterministic rather than dependent on what the test bucket happens to hold.
+	sharedMountProfilesNumObjects     = "1000"
+	sharedMountProfilesTotalSizeBytes = "104857600" // 100MiB
+
+	// The whole bucket fits the FUSE memory budget, so the recommended file cache holds it all.
+	sharedMountProfilesRecommendedFileCacheMiB = 100
+	sharedMountProfilesOverrideStatCacheMiB    = 10
+
+	mib = 1024 * 1024
+
+	// sharedMountFSGroup is carried by the Mounter Pod's PodTemplate and by every workload pod on
+	// the volume. Both the mutating webhook and the CSI node server reject any pod on a shared
+	// mount whose fsGroup differs from the Mounter Pod's, so this value cannot vary per pod.
+	sharedMountFSGroup = int64(3003)
+
+	// Modes the CSI driver asks gcsfuse for when kubelet delegates fsGroup: it passes
+	// gid=<fsGroup>, file-mode=664 and dir-mode=775. See parseRequestArguments in
+	// pkg/csi_driver/utils.go.
+	sharedMountExpectedFileMode = "-rw-rw-r--"
+	sharedMountExpectedDirMode  = "drwxrwxr-x"
+
+	// An identity that is deliberately not a member of sharedMountFSGroup. Under shared mount no
+	// admitted pod can be a non-member, so this is reached by dropping privileges inside a pod.
+	sharedMountNonMemberUser = "nonmember"
+	sharedMountNonMemberID   = "9999"
 )
+
+// GCSFuseProfilesEnabled reports whether the GCSFuse profiles feature is enabled for this test
+// run. The shared mount suite is registered unconditionally, so it uses this to skip its
+// profiles spec. It is set from e2e_test.go.
+var GCSFuseProfilesEnabled bool
 
 type gcsFuseCSISharedMountTestSuite struct {
 	tsInfo storageframework.TestSuiteInfo
@@ -96,7 +136,35 @@ func setupAndDeploySharedMountPod(ctx context.Context, f *framework.Framework, v
 	return tPod, mounterPod
 }
 
+// annotateMounterPodTemplate points the volume's PVC at the given mounter PodTemplate.
+// RetryOnConflict refetches the latest PVC resourceVersion, which pv-controller and other
+// background controllers bump when the claim transitions to Bound, to avoid 409 Conflict errors.
+func annotateMounterPodTemplate(ctx context.Context, f *framework.Framework, vr *storageframework.VolumeResource, templateName string) {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		currentPVC, getErr := f.ClientSet.CoreV1().PersistentVolumeClaims(f.Namespace.Name).Get(ctx, vr.Pvc.Name, metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+		if currentPVC.Annotations == nil {
+			currentPVC.Annotations = make(map[string]string)
+		}
+		currentPVC.Annotations[webhook.MounterPodTemplateAnnotation] = templateName
+		updatedPVC, updateErr := f.ClientSet.CoreV1().PersistentVolumeClaims(f.Namespace.Name).Update(ctx, currentPVC, metav1.UpdateOptions{})
+		if updateErr == nil {
+			vr.Pvc = updatedPVC
+		}
+
+		return updateErr
+	})
+	framework.ExpectNoError(err, "failed to update PVC with mounter pod template annotation")
+}
+
 func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.TestDriver, pattern storageframework.TestPattern) {
+	gcsfuseDriver, ok := driver.(*specs.GCSFuseCSITestDriver)
+	if !ok {
+		framework.Failf("This test requires a GCSFuseCSITestDriver but received a %T", driver)
+	}
+
 	type local struct {
 		config             *storageframework.PerTestConfig
 		volumeResourceList []*storageframework.VolumeResource
@@ -119,6 +187,22 @@ func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.Tes
 			if len(configPrefix) > 0 && configPrefix[0] == specs.SidecarAndSharedMountCoexistencePrefix && i == 0 {
 				// Volume 0: Sidecar-mode volume (CSI ephemeral inline)
 				l.volumeResourceList = append(l.volumeResourceList, storageframework.CreateVolumeResource(ctx, driver, l.config, storageframework.DefaultFsCSIEphemeralVolume, e2evolume.SizeRange{}))
+				continue
+			}
+			if len(configPrefix) > 0 && configPrefix[0] == specs.SharedMountProfilesPrefix {
+				// Bind the volume to a GCSFuse profile StorageClass, override the bucket scan so
+				// the recommendation is deterministic, and override the metadata stat cache size
+				// so the merge with the recommendation can be observed.
+				l.volumeResourceList = append(l.volumeResourceList, specs.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{}, specs.VolumeResourceOptions{
+					StorageClassName: trainingProfile,
+					PVAnnotations: map[string]string{
+						putil.AnnotationStatus:     putil.ScanOverride,
+						putil.AnnotationNumObjects: sharedMountProfilesNumObjects,
+						putil.AnnotationTotalSize:  sharedMountProfilesTotalSizeBytes,
+					},
+					PVMountOptions: []string{fmt.Sprintf("%s:%d", metadataStatCacheMaxSizeMiBMountOptionKey, sharedMountProfilesOverrideStatCacheMiB)},
+				}))
+
 				continue
 			}
 			l.volumeResourceList = append(l.volumeResourceList, specs.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{}))
@@ -185,6 +269,104 @@ func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.Tes
 		verifyCloudProfileExists(profilerClient, util.MounterPodNamePrefix, expectedVersion)
 
 		return workloadPod, mounterPod, profilerClient, expectedVersion
+	}
+
+	performSharedMountFileOperations := func(tPod *specs.TestPod, mountPath string) {
+		testFileName := fmt.Sprintf("test-file-%s.txt", uuid.NewString())
+		filePath := fmt.Sprintf("%s/%s", mountPath, testFileName)
+		content := "data written for shared mount metrics test"
+
+		// Write and read file to generate filesystem and GCS I/O activity.
+		tPod.VerifyWriteAndReadFile(f, filePath, content)
+
+		// Touch a file.
+		touchFile := fmt.Sprintf("%s/touch-%s.txt", mountPath, uuid.NewString())
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("touch %s", touchFile))
+
+		// List the mount directory.
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("ls -la %s", mountPath))
+
+		// Remove the touched file.
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("rm %s", touchFile))
+	}
+
+	scrapePrometheusMetrics := func(tPod *specs.TestPod, vr *storageframework.VolumeResource, mountPath string) (map[string]*dto.MetricFamily, error) {
+		promFileName := fmt.Sprintf("metrics-%s.prom", uuid.NewString())
+
+		reportDir := framework.TestContext.ReportDir
+		if reportDir == "" {
+			reportDir = os.TempDir()
+		}
+		promLocalDir := filepath.Join(reportDir, f.Namespace.Name)
+		err := os.MkdirAll(promLocalDir, 0o755)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp dir for metrics: %w", err)
+		}
+		promLocalPath := filepath.Join(promLocalDir, promFileName)
+		defer os.Remove(promLocalPath)
+
+		return scrapeGCSFuseMetrics(ctx, f, gcsfuseDriver, tPod, vr.Pv.Spec.CSI.VolumeHandle, mountPath, promFileName, promLocalPath)
+	}
+
+	getMounterPodNameForVolume := func(families map[string]*dto.MetricFamily, bucketName, volumeName, namespace string) string {
+		for _, mf := range families {
+			for _, m := range mf.GetMetric() {
+				labels := make(map[string]string, len(m.GetLabel()))
+				for _, pair := range m.GetLabel() {
+					labels[pair.GetName()] = pair.GetValue()
+				}
+				if labels["bucket_name"] == bucketName &&
+					labels["volume_name"] == volumeName &&
+					labels["namespace_name"] == namespace &&
+					labels["pod_name"] != "" {
+					return labels["pod_name"]
+				}
+			}
+		}
+		return ""
+	}
+
+	verifyNoMetricsForPod := func(g gomega.Gomega, families map[string]*dto.MetricFamily, forbiddenPodName string) {
+		for metricName, mf := range families {
+			for _, m := range mf.GetMetric() {
+				for _, pair := range m.GetLabel() {
+					if pair.GetName() == "pod_name" {
+						g.Expect(pair.GetValue()).ToNot(gomega.Equal(forbiddenPodName), fmt.Sprintf("Found metric %q with forbidden pod_name %q: %+v", metricName, forbiddenPodName, m))
+					}
+				}
+			}
+		}
+	}
+
+	verifyVolumeMetrics := func(g gomega.Gomega, families map[string]*dto.MetricFamily, bucketName, volumeName, expectedMounterPodName, workloadPodName, namespace string) {
+		metricsFound := 0
+		for _, metricName := range expectedMetricNames {
+			if gcsfuseDriver.EnableZB && metricName == "gcs_reader_count" {
+				continue
+			}
+			mf := families[metricName]
+			if mf == nil {
+				mf = families["volume_"+metricName]
+			}
+			if mf == nil {
+				continue
+			}
+			metricsList := metricsForVolume(mf, bucketName, expectedMounterPodName, volumeName, namespace, true /* expectEmptyPodUID */)
+			if len(metricsList) > 0 {
+				metricsFound++
+			}
+		}
+		g.Expect(metricsFound).To(gomega.BeNumerically(">", 0), fmt.Sprintf("expected metrics to be found for volume %s under Mounter Pod %s", volumeName, expectedMounterPodName))
+
+		fsOpsFamily := families["fs_ops_count"]
+		if fsOpsFamily == nil {
+			fsOpsFamily = families["volume_fs_ops_count"]
+		}
+		g.Expect(fsOpsFamily).ToNot(gomega.BeNil(), "expected fs_ops_count metric family to be present")
+		fsOpsMetrics := metricsForVolume(fsOpsFamily, bucketName, expectedMounterPodName, volumeName, namespace, true /* expectEmptyPodUID */)
+		g.Expect(fsOpsMetrics).ToNot(gomega.BeEmpty(), fmt.Sprintf("expected fs_ops_count metrics for volume %s with pod_name %s", volumeName, expectedMounterPodName))
+
+		verifyNoMetricsForPod(g, families, workloadPodName)
 	}
 
 	// TC: Sidecar and Shared Mount Coexistence Test
@@ -530,6 +712,9 @@ func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.Tes
 	// Verify that the CSI Node driver detects kernel-params.json and updates the host node kernel parameters.
 	// Verify that the workload pod can successfully read and write data to the volume.
 	ginkgo.It("[shared-mount] should verify kernel parameters are applied via mounter pod and host node settings are updated", func() {
+		if zbEnabled(driver) {
+			e2eskipper.Skipf("skip for zonal bucket")
+		}
 		skipIfKernelParamsNotSupported()
 		init(1, specs.EnableCustomReadAhead)
 		defer cleanup()
@@ -758,5 +943,480 @@ func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.Tes
 		logs, err := e2epod.GetPodLogs(ctx, f.ClientSet, f.Namespace.Name, workloadPod.GetPodName(), specs.TesterContainerName)
 		framework.ExpectNoError(err, "failed to get workload container logs")
 		gomega.Expect(strings.ToLower(logs)).NotTo(gomega.ContainSubstring("error"), "expected no errors in workload container logs")
+	})
+
+	// TC: Shared Mount Metrics Test - Scenario 1: Single Volume Metrics Emission
+	// 1. Create a PV/PVC with sharedMount: true.
+	// 2. Create a workload pod referencing the PVC.
+	// 3. Verify that exactly one Mounter Pod is created for the volume.
+	// 4. Exec into the workload pod and perform file operations (read, write, touch, ls, rm) on the mount path to generate activity.
+	// 5. Scrape Prometheus metrics from the CSI driver node endpoint.
+	// 6. Verify that metrics exist for the volume and that the pod_name label matches the Mounter Pod name (rather than the workload pod name).
+	ginkgo.It("[shared-mount] metrics should emit metrics for a single volume with mounter pod name label", func() {
+		init(1)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(1))
+		gomega.Expect(l.volumeResourceList[0]).ToNot(gomega.BeNil())
+		sharedVR := l.volumeResourceList[0]
+
+		ginkgo.By("Configuring and deploying the workload pod referencing the shared-mount PVC")
+		workloadPod, mounterPod := setupAndDeploySharedMountPod(ctx, f, sharedVR)
+		defer workloadPod.Cleanup(ctx)
+
+		ginkgo.By("Performing file operations inside the workload pod to generate file activity")
+		performSharedMountFileOperations(workloadPod, sharedMountPath)
+
+		ginkgo.By("Scraping Prometheus metrics and verifying volume metrics")
+		bucketName := sharedVR.Pv.Spec.CSI.VolumeHandle
+		volumeName := sharedVR.Pv.Name
+
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			families, err := scrapePrometheusMetrics(workloadPod, sharedVR, sharedMountPath)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			verifyVolumeMetrics(g, families, bucketName, volumeName, mounterPod.Name, workloadPod.GetPodName(), f.Namespace.Name)
+		}, "1m", "5s").Should(gomega.Succeed())
+	})
+
+	// TC: Shared Mount Metrics Test - Scenario 2: Multiple Volumes on Single Workload Pod
+	// 1. Create two distinct PV/PVCs with sharedMount: true.
+	// 2. Create a single workload pod referencing both PVCs.
+	// 3. Verify that exactly two separate Mounter Pods are created (one per volume).
+	// 4. Exec into the workload pod and generate file activity on both mount paths.
+	// 5. Scrape Prometheus metrics from the CSI driver node endpoint.
+	// 6. Verify that metrics are exported separately for each volume, with each set of metrics correctly labeled with its corresponding Mounter Pod name.
+	ginkgo.It("[shared-mount] metrics should emit separate metrics for multiple volumes on a single workload pod", func() {
+		init(2, specs.ForceNewBucketPrefix)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(2))
+		vr1 := l.volumeResourceList[0]
+		vr2 := l.volumeResourceList[1]
+		gomega.Expect(vr1).ToNot(gomega.BeNil())
+		gomega.Expect(vr2).ToNot(gomega.BeNil())
+
+		mountPath1 := "/mnt/shared-1"
+		mountPath2 := "/mnt/shared-2"
+
+		ginkgo.By("Configuring and deploying a single workload pod referencing both shared-mount PVCs")
+		workloadPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		workloadPod.SetupVolume(vr1, "shared-vol-1", mountPath1, false /* readOnly */)
+		workloadPod.SetupVolume(vr2, "shared-vol-2", mountPath2, false /* readOnly */)
+		workloadPod.Create(ctx)
+		defer workloadPod.Cleanup(ctx)
+
+		ginkgo.By("Waiting for the workload pod to be running")
+		workloadPod.WaitForRunning(ctx)
+		workloadPod.VerifySidecarPresence(false /* expectPresent */)
+
+		nodeName := workloadPod.GetNode()
+
+		ginkgo.By("Verifying exactly two separate Mounter Pods are created on the node")
+		mounterPods := specs.VerifyMounterPods(ctx, f.ClientSet, f.Namespace.Name, 2, nodeName)
+
+		ginkgo.By("Generating file activity on both mount paths")
+		performSharedMountFileOperations(workloadPod, mountPath1)
+		performSharedMountFileOperations(workloadPod, mountPath2)
+
+		ginkgo.By("Scraping Prometheus metrics and verifying separate metrics for each volume")
+		bucket1 := vr1.Pv.Spec.CSI.VolumeHandle
+		bucket2 := vr2.Pv.Spec.CSI.VolumeHandle
+		volName1 := vr1.Pv.Name
+		volName2 := vr2.Pv.Name
+		createdMounterNames := []string{mounterPods.Items[0].Name, mounterPods.Items[1].Name}
+
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			families, err := scrapePrometheusMetrics(workloadPod, vr1, mountPath1)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+
+			mounterPodName1 := getMounterPodNameForVolume(families, bucket1, volName1, f.Namespace.Name)
+			mounterPodName2 := getMounterPodNameForVolume(families, bucket2, volName2, f.Namespace.Name)
+
+			g.Expect(mounterPodName1).ToNot(gomega.BeEmpty(), fmt.Sprintf("expected to find Mounter Pod name for volume %s", volName1))
+			g.Expect(mounterPodName2).ToNot(gomega.BeEmpty(), fmt.Sprintf("expected to find Mounter Pod name for volume %s", volName2))
+			g.Expect(mounterPodName1).ToNot(gomega.Equal(mounterPodName2), "expected distinct Mounter Pods for distinct volumes")
+
+			g.Expect(createdMounterNames).To(gomega.ContainElement(mounterPodName1))
+			g.Expect(createdMounterNames).To(gomega.ContainElement(mounterPodName2))
+
+			verifyVolumeMetrics(g, families, bucket1, volName1, mounterPodName1, workloadPod.GetPodName(), f.Namespace.Name)
+			verifyVolumeMetrics(g, families, bucket2, volName2, mounterPodName2, workloadPod.GetPodName(), f.Namespace.Name)
+		}, "1m", "5s").Should(gomega.Succeed())
+	})
+
+	// TC: Shared Mount Metrics Test - Scenario 3: Multiple Workload Pods Sharing the Same Volume
+	// 1. Create a PV/PVC with sharedMount: true.
+	// 2. Create two workload pods (Pod A and Pod B) on the same node referencing the same PVC.
+	// 3. Verify that exactly one shared Mounter Pod is created for the volume.
+	// 4. Exec into both Pod A and Pod B to write data and perform file operations on their respective mount paths.
+	// 5. Scrape Prometheus metrics from the CSI driver node endpoint.
+	// 6. Verify that metrics for the volume are collected under the shared Mounter Pod name and reflect the aggregated operations performed by both workload pods.
+	ginkgo.It("[shared-mount] metrics should collect aggregated metrics under shared mounter pod for multiple workload pods", func() {
+		init(1)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(1))
+		gomega.Expect(l.volumeResourceList[0]).ToNot(gomega.BeNil())
+		sharedVR := l.volumeResourceList[0]
+
+		ginkgo.By("Configuring and deploying workload Pod A referencing the shared-mount PVC")
+		podA, mounterPod := setupAndDeploySharedMountPod(ctx, f, sharedVR)
+		defer podA.Cleanup(ctx)
+		nodeName := podA.GetNode()
+
+		ginkgo.By("Configuring and deploying workload Pod B on the same node referencing the same PVC")
+		podB := specs.NewTestPod(f.ClientSet, f.Namespace)
+		podB.SetupVolume(sharedVR, sharedVolName, sharedMountPath, false /* readOnly */)
+		podB.SetNodeAffinity(nodeName, true /* sameNode */)
+		podB.Create(ctx)
+		defer podB.Cleanup(ctx)
+
+		ginkgo.By("Waiting for workload Pod B to be running on the same node")
+		podB.WaitForRunning(ctx)
+		podB.VerifySidecarPresence(false /* expectPresent */)
+		gomega.Expect(podB.GetNode()).To(gomega.Equal(nodeName), "expected Pod B to be scheduled on the same node as Pod A")
+
+		ginkgo.By("Verifying exactly one shared Mounter Pod is created for the volume")
+		specs.VerifyMounterPods(ctx, f.ClientSet, f.Namespace.Name, 1, nodeName)
+
+		ginkgo.By("Performing file operations from Pod A")
+		podAFile := fmt.Sprintf("%s/file-from-pod-a.txt", sharedMountPath)
+		podA.VerifyWriteAndReadFile(f, podAFile, "data from workload pod A")
+		performSharedMountFileOperations(podA, sharedMountPath)
+
+		ginkgo.By("Performing file operations from Pod B")
+		podBFile := fmt.Sprintf("%s/file-from-pod-b.txt", sharedMountPath)
+		podB.VerifyWriteAndReadFile(f, podBFile, "data from workload pod B")
+		podB.VerifyReadFile(f, podAFile, "data from workload pod A")
+		performSharedMountFileOperations(podB, sharedMountPath)
+
+		ginkgo.By("Scraping Prometheus metrics and verifying aggregated operations under shared mounter pod")
+		bucketName := sharedVR.Pv.Spec.CSI.VolumeHandle
+		volumeName := sharedVR.Pv.Name
+
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			families, err := scrapePrometheusMetrics(podA, sharedVR, sharedMountPath)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+
+			verifyVolumeMetrics(g, families, bucketName, volumeName, mounterPod.Name, podA.GetPodName(), f.Namespace.Name)
+			verifyNoMetricsForPod(g, families, podB.GetPodName())
+
+			// verifyVolumeMetrics already asserted fs_ops_count is present for this Mounter
+			// Pod, so just total it up to check both pods' operations are aggregated.
+			metricsList := metricsForVolume(families["fs_ops_count"], bucketName, mounterPod.Name, volumeName, f.Namespace.Name, true /* expectEmptyPodUID */)
+
+			var totalFsOps uint64
+			for _, m := range metricsList {
+				totalFsOps += uint64(m.GetCounter().GetValue())
+			}
+			g.Expect(totalFsOps).To(gomega.BeNumerically(">", 10), "expected aggregated fs_ops_count to reflect operations from both pods")
+		}, "1m", "5s").Should(gomega.Succeed())
+	})
+
+	// TC: GCSFuse Profiles with Shared Mount Test
+	// 1. Create a PV/PVC with sharedMount: true bound to a GCSFuse profile StorageClass, with the
+	//    PV overriding the recommended metadata stat cache size.
+	// 2. Create a workload pod referencing the PVC.
+	// 3. Verify the placeholder file cache volumes and volume mounts are injected into the Mounter
+	//    Pod instead of the workload pod, which has no gcsfuse sidecar to host them.
+	// 4. Verify the Mounter Pod receives the recommendation, merged with the mount options from
+	//    the StorageClass and the PV.
+	// 5. Verify the workload pod can read from and write to the shared mount.
+	ginkgo.It("[shared-mount] profiles should inject placeholder cache volumes into the Mounter Pod and merge the recommendation with StorageClass and PV mount options", func() {
+		if !GCSFuseProfilesEnabled {
+			e2eskipper.Skipf("GCSFuse profiles are not enabled for this test run")
+		}
+
+		init(1, specs.SharedMountProfilesPrefix)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(1))
+		sharedVR := l.volumeResourceList[0]
+
+		ginkgo.By("Configuring and deploying the workload pod referencing the shared-mount profile PVC")
+		workloadPod, mounterPod := setupAndDeploySharedMountPod(ctx, f, sharedVR)
+
+		// placeholderCacheVolumes returns the placeholder file cache volumes in the pod spec,
+		// keyed by volume name.
+		placeholderCacheVolumes := func(pod *corev1.Pod) map[string]corev1.Volume {
+			found := map[string]corev1.Volume{}
+			for _, volume := range pod.Spec.Volumes {
+				switch volume.Name {
+				case webhook.SidecarContainerFileCacheEphemeralDiskVolumeName, webhook.SidecarContainerFileCacheRamDiskVolumeName:
+					found[volume.Name] = volume
+				}
+			}
+
+			return found
+		}
+
+		// placeholderCacheMountPaths returns the mount paths of the placeholder file cache volume
+		// mounts in the given containers, keyed by volume name.
+		placeholderCacheMountPaths := func(containers []corev1.Container) map[string]string {
+			found := map[string]string{}
+			for _, container := range containers {
+				for _, volumeMount := range container.VolumeMounts {
+					switch volumeMount.Name {
+					case webhook.SidecarContainerFileCacheEphemeralDiskVolumeName, webhook.SidecarContainerFileCacheRamDiskVolumeName:
+						found[volumeMount.Name] = volumeMount.MountPath
+					}
+				}
+			}
+
+			return found
+		}
+
+		ginkgo.By("Verifying the placeholder file cache volumes are NOT injected into the workload pod")
+		workloadPodSpec, err := workloadPod.RefreshPod(ctx)
+		framework.ExpectNoError(err, "failed to get the workload pod")
+		gomega.Expect(placeholderCacheVolumes(workloadPodSpec)).To(gomega.BeEmpty())
+		gomega.Expect(placeholderCacheMountPaths(workloadPodSpec.Spec.Containers)).To(gomega.BeEmpty())
+
+		ginkgo.By("Verifying the placeholder file cache volumes are injected into the Mounter Pod")
+		mounterVolumes := placeholderCacheVolumes(mounterPod)
+		gomega.Expect(mounterVolumes).To(gomega.HaveLen(2))
+		gomega.Expect(mounterVolumes).To(gomega.HaveKey(webhook.SidecarContainerFileCacheEphemeralDiskVolumeName))
+		gomega.Expect(mounterVolumes).To(gomega.HaveKey(webhook.SidecarContainerFileCacheRamDiskVolumeName))
+		gomega.Expect(mounterVolumes[webhook.SidecarContainerFileCacheEphemeralDiskVolumeName].EmptyDir).ToNot(gomega.BeNil())
+		gomega.Expect(mounterVolumes[webhook.SidecarContainerFileCacheRamDiskVolumeName].EmptyDir).ToNot(gomega.BeNil())
+
+		gomega.Expect(mounterPod.Spec.Containers).To(gomega.HaveLen(1))
+		gomega.Expect(mounterPod.Spec.Containers[0].Name).To(gomega.Equal(util.MounterPodNamePrefix))
+		gomega.Expect(placeholderCacheMountPaths(mounterPod.Spec.Containers)).To(gomega.Equal(map[string]string{
+			webhook.SidecarContainerFileCacheEphemeralDiskVolumeName: webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath,
+			webhook.SidecarContainerFileCacheRamDiskVolumeName:       webhook.SidecarContainerFileCacheRamDiskVolumeMountPath,
+		}))
+
+		ginkgo.By("Verifying the recommendation targets the Mounter Pod and honors the PV cache override")
+		// Under shared mount the recommendation is made against the Mounter Pod rather than the
+		// workload pod, so the log line is keyed to the Mounter Pod's name.
+		var recommendation profiles.GCSFuseCSIRecommendationLog
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			line, err := workloadPod.FindDriverLogLineContaining(gcsFuseCsiRecommendationLog, mounterPod.Name)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(line).NotTo(gomega.BeEmpty(), "no matching log line found")
+			g.Expect(json.Unmarshal([]byte(line), &recommendation)).To(gomega.Succeed(), fmt.Sprintf("failed to parse the recommendation log line %q", line))
+		}, retryTimeout, retryPolling).Should(gomega.Succeed())
+
+		gomega.Expect(recommendation.Target.ContainerName).To(gomega.Equal(util.MounterPodNamePrefix))
+		gomega.Expect(recommendation.Target.PVName).To(gomega.Equal(sharedVR.Pv.Name))
+		gomega.Expect(recommendation.Decision.MetadataStatCacheBytes).To(gomega.Equal(int64(sharedMountProfilesOverrideStatCacheMiB*mib)),
+			"expected the PV metadata stat cache override to win over the recommendation")
+		gomega.Expect(recommendation.Decision.FileCacheBytes).To(gomega.Equal(int64(sharedMountProfilesRecommendedFileCacheMiB * mib)))
+		gomega.Expect(recommendation.Decision.FileCacheMedium).To(gomega.BeElementOf(util.MediumRAM, util.MediumLSSD))
+
+		ginkgo.By("Verifying the Mounter Pod merged the StorageClass and PV mount options with the recommendation")
+		expectedCacheDir := webhook.SidecarContainerFileCacheRamDiskVolumeMountPath
+		if recommendation.Decision.FileCacheMedium == util.MediumLSSD {
+			expectedCacheDir = webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath
+		}
+		mounterPodLogs, err := specs.GetMounterPodLogs(f.Namespace.Name, mounterPod.Name)
+		framework.ExpectNoError(err, "failed to get the Mounter Pod logs")
+		for _, expected := range []string{
+			// Contributed by the profile StorageClass.
+			fmt.Sprintf("%s:%s", profileMountOptionKey, "aiml-training"),
+			// Contributed by the PV, overriding the recommended size.
+			fmt.Sprintf("%s:%d", metadataStatCacheMaxSizeMiBMountOptionKey, sharedMountProfilesOverrideStatCacheMiB),
+			// Contributed by the recommendation.
+			fmt.Sprintf("%s:%d", fileCacheSizeMiBMountOptionKey, sharedMountProfilesRecommendedFileCacheMiB),
+			fmt.Sprintf("%s:%s", cacheDirKey, expectedCacheDir),
+		} {
+			gomega.Expect(mounterPodLogs).To(gomega.ContainSubstring(expected))
+		}
+		// Unlike the sidecar architecture, the Mounter Pod serves a single volume, so gcsfuse is
+		// pointed at the cache volume root instead of a per-volume subdirectory.
+		gomega.Expect(mounterPodLogs).ToNot(gomega.ContainSubstring(expectedCacheDir + "/.volumes"))
+
+		ginkgo.By("Verifying the workload pod can write and read from its shared-mounted volume")
+		workloadPod.VerifyRWMount(f, sharedMountPath)
+		testFilePath := fmt.Sprintf("%s/test-profiles.txt", sharedMountPath)
+		testContent := "hello from the shared mount profiles test"
+		workloadPod.VerifyWriteAndReadFile(f, testFilePath, testContent)
+	})
+
+	// TC: Error Propagation Test
+	// Verify that a GCSFuse failure inside the Mounter Pod is surfaced to the workload pod. An
+	// invalid mount option makes the Mounter Pod's GCSFuse process fail to start, so the Mounter
+	// Pod writes the failure to the error file in its gke-gcsfuse-tmp emptyDir. The CSI driver
+	// reads that error file while serving the workload pod's volume request and returns the
+	// failure, which Kubelet records on the workload pod as a FailedMount event.
+	ginkgo.It("[shared-mount] should propagate Mounter Pod GCSFuse errors to the workload pod", func() {
+		init(1, specs.SharedMountInvalidMountOptionsVolumePrefix)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(1))
+		gomega.Expect(l.volumeResourceList[0]).ToNot(gomega.BeNil())
+
+		ginkgo.By("Configuring and deploying the workload pod referencing the shared-mount PVC")
+		// The mount is expected to fail, so the pod never becomes running and
+		// setupAndDeploySharedMountPod cannot be reused here.
+		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		tPod.SetupVolume(l.volumeResourceList[0], sharedVolName, sharedMountPath, false /* readOnly */)
+		tPod.Create(ctx)
+		defer tPod.Cleanup(ctx)
+
+		ginkgo.By("Checking that the Mounter Pod GCSFuse error is surfaced to the workload pod")
+		tPod.WaitForFailedMountError(ctx, codes.InvalidArgument.String())
+		tPod.WaitForFailedMountError(ctx, "-invalid-option")
+	})
+
+	// TC: fsGroup with Shared Mount Test
+	// Verify Linux fsGroup permission delegation, file ownership, and cross-pod collaboration over a
+	// single shared mount. Four pods test the different fsGroup configurations, all carrying fsGroup 3003:
+	//   Pod A (1001/2002) rw       - Default Read/Write and Metadata
+	//   Pod B (4004/5005) rw       - cross-UID collaboration on the same mount
+	//   Pod C (1001/2002) readOnly - kernel read-only enforcement over fsGroup write bits
+	//   Pod D (root)      rw       - a subprocess outside the fsGroup, reachable only by dropping
+	//                                privileges, since admission guarantees every pod is a member
+	//
+	// The webhook's rejection of a mismatched fsGroup is deliberately NOT retested here; it is
+	// already asserted by the PodTemplate overrides spec above.
+	ginkgo.It("[shared-mount] should delegate fsGroup ownership and enforce read-only, non-member, and cross-pod access on a shared mount", func() {
+		init(1)
+		defer cleanup()
+
+		gomega.Expect(l.volumeResourceList).To(gomega.HaveLen(1))
+		gomega.Expect(l.volumeResourceList[0]).ToNot(gomega.BeNil())
+		sharedVR := l.volumeResourceList[0]
+		gomega.Expect(sharedVR.Pvc).ToNot(gomega.BeNil())
+
+		fsGroupStr := strconv.FormatInt(sharedMountFSGroup, 10)
+		file1 := fmt.Sprintf("%s/file1.txt", sharedMountPath)
+		file2 := fmt.Sprintf("%s/file2.txt", sharedMountPath)
+		dir1 := fmt.Sprintf("%s/dir1", sharedMountPath)
+		podAContent := "hello from pod A"
+		podBAppend := "appended by pod B"
+		podBContent := "hello from pod B"
+		podAAppend := "appended by pod A"
+
+		// The default mounter PodTemplate provisioned by PrepareTest carries no fsGroup, and a pod
+		// with an fsGroup is rejected against such a template, so this spec needs its own.
+		templateName := "fsgroup-mounter-template-" + rand.String(6)
+		ginkgo.By(fmt.Sprintf("Creating the mounter PodTemplate %s with fsGroup %s", templateName, fsGroupStr))
+		_, err := specs.CreateMounterPodTemplate(ctx, f.ClientSet, f.Namespace.Name, specs.MounterPodTemplateOptions{
+			Name:               templateName,
+			ServiceAccountName: specs.K8sServiceAccountName,
+			FSGroup:            ptr.To(sharedMountFSGroup),
+		})
+		framework.ExpectNoError(err, "failed to create the fsGroup mounter pod template")
+
+		// Must happen before the first SetupVolume call, which otherwise defaults the PVC to the
+		// fsGroup-less template.
+		ginkgo.By(fmt.Sprintf("Annotating the PVC %s with the PodTemplate", sharedVR.Pvc.Name))
+		annotateMounterPodTemplate(ctx, f, sharedVR, templateName)
+
+		// newFSGroupPod builds a workload pod on the shared volume. fsGroup is not a parameter: every
+		// pod on this volume must match the PodTemplate's. The pod's default ServiceAccountName is
+		// already K8sServiceAccountName, which the template also pins, so admission accepts it.
+		newFSGroupPod := func(uid, gid int, readOnly bool, nodeName string) *specs.TestPod {
+			tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+			tPod.SetNonRootSecurityContext(uid, gid, int(sharedMountFSGroup))
+			tPod.SetupVolume(sharedVR, sharedVolName, sharedMountPath, readOnly)
+			if nodeName != "" {
+				tPod.SetNodeAffinity(nodeName, true /* sameNode */)
+			}
+
+			return tPod
+		}
+
+		// verifyOwnershipAndMode asserts the mode and GID gcsfuse reports for path. `ls -ln` columns
+		// are: mode links uid gid size date name, and -d makes a directory report itself rather than
+		// its contents. The UID column is intentionally not asserted: the driver passes only
+		// gid=/file-mode=/dir-mode= to gcsfuse, so the reported owner is the Mounter Pod's gcsfuse
+		// process rather than the workload that created the file.
+		verifyOwnershipAndMode := func(tPod *specs.TestPod, path, expectedMode string) {
+			out := tPod.VerifyExecInPodSucceedWithOutput(f, specs.TesterContainerName, fmt.Sprintf("ls -lnd %s | awk '{print $1, $4}'", path))
+			gomega.Expect(strings.TrimSpace(out)).To(gomega.Equal(fmt.Sprintf("%s %s", expectedMode, fsGroupStr)),
+				fmt.Sprintf("expected %s to report mode %s and GID %s", path, expectedMode, fsGroupStr))
+		}
+
+		// Scenario A: single non-root pod with fsGroup.
+		ginkgo.By("Deploying Pod A (UID 1001, GID 2002) referencing the shared-mount PVC")
+		podA := newFSGroupPod(1001, 2002, false /* readOnly */, "")
+		podA.Create(ctx)
+		defer podA.Cleanup(ctx)
+		podA.WaitForRunning(ctx)
+		podA.VerifySidecarPresence(false /* expectPresent */)
+		nodeName := podA.GetNode()
+
+		ginkgo.By("Verifying exactly one Mounter Pod backs the volume")
+		specs.VerifyMounterPods(ctx, f.ClientSet, f.Namespace.Name, 1, nodeName)
+
+		ginkgo.By("Verifying Pod A can write a file and create a directory on the shared mount")
+		podA.VerifyRWMount(f, sharedMountPath)
+		podA.VerifyWriteAndReadFile(f, file1, podAContent)
+		podA.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mkdir -p %s", dir1))
+
+		ginkgo.By("Verifying the new file and directory carry the gcsfuse GID and modes")
+		verifyOwnershipAndMode(podA, file1, sharedMountExpectedFileMode)
+		verifyOwnershipAndMode(podA, dir1, sharedMountExpectedDirMode)
+
+		// Scenario B: cross-pod collaboration between two different UIDs on one mount.
+		ginkgo.By("Deploying Pod B (UID 4004, GID 5005) on the same node, sharing the volume")
+		podB := newFSGroupPod(4004, 5005, false /* readOnly */, nodeName)
+		podB.Create(ctx)
+		defer podB.Cleanup(ctx)
+		podB.WaitForRunning(ctx)
+		gomega.Expect(podB.GetNode()).To(gomega.Equal(nodeName), "expected Pod B to be scheduled on the same node as Pod A")
+
+		ginkgo.By("Verifying the second pod reuses the same Mounter Pod rather than spawning another")
+		specs.VerifyMounterPods(ctx, f.ClientSet, f.Namespace.Name, 1, nodeName)
+
+		ginkgo.By("Verifying Pod B reads Pod A's file and appends to it")
+		podB.VerifyRWMount(f, sharedMountPath)
+		podB.VerifyReadFile(f, file1, podAContent)
+		podB.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("echo '%s' >> %s", podBAppend, file1))
+
+		ginkgo.By("Verifying Pod A sees Pod B's appended content alongside its own")
+		podA.VerifyReadFile(f, file1, podBAppend)
+		podA.VerifyReadFile(f, file1, podAContent)
+
+		ginkgo.By("Verifying Pod B can create a file that Pod A reads and appends to")
+		podB.VerifyWriteAndReadFile(f, file2, podBContent)
+		podA.VerifyReadFile(f, file2, podBContent)
+		podA.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("echo '%s' >> %s", podAAppend, file2))
+		podB.VerifyReadFile(f, file2, podAAppend)
+
+		ginkgo.By("Verifying both shared files still report the gcsfuse GID and mode after cross-pod writes")
+		verifyOwnershipAndMode(podA, file1, sharedMountExpectedFileMode)
+		verifyOwnershipAndMode(podB, file2, sharedMountExpectedFileMode)
+
+		// Scenario C: read-only volume, mounted from the same shared mount as the rw pods above.
+		ginkgo.By("Deploying Pod C with the volume mounted read-only on the same node")
+		podC := newFSGroupPod(1001, 2002, true /* readOnly */, nodeName)
+		podC.Create(ctx)
+		defer podC.Cleanup(ctx)
+		podC.WaitForRunning(ctx)
+
+		ginkgo.By("Verifying Pod C can read and list the shared mount")
+		podC.VerifyROMount(f, sharedMountPath)
+		podC.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("ls -l %s", sharedMountPath))
+		podC.VerifyReadFile(f, file1, podAContent)
+
+		ginkgo.By("Verifying the kernel read-only mount takes precedence over the fsGroup write permission")
+		podC.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("echo blocked > %s/ro-new.txt", sharedMountPath), "Read-only file system")
+		podC.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("echo blocked >> %s", file1), "Read-only file system")
+		podC.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("mkdir %s/ro-dir", sharedMountPath), "Read-only file system")
+
+		// Scenario D: a process with no fsGroup membership. Pod D runs as root purely so it can drop
+		// privileges; the pods above cannot, lacking CAP_SETUID.
+		ginkgo.By("Deploying Pod D (root, fsGroup 3003) to exercise a process outside the fsGroup")
+		podD := newFSGroupPod(0 /* root */, 0, false /* readOnly */, nodeName)
+		podD.Create(ctx)
+		defer podD.Cleanup(ctx)
+		podD.WaitForRunning(ctx)
+
+		ginkgo.By("Registering a non-member identity inside Pod D")
+		// BusyBox su resolves users through /etc/passwd and rejects bare numeric UIDs.
+		podD.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf(
+			"echo '%s:x:%s:%s:::/bin/sh' >> /etc/passwd && echo '%s:x:%s:' >> /etc/group",
+			sharedMountNonMemberUser, sharedMountNonMemberID, sharedMountNonMemberID, sharedMountNonMemberUser, sharedMountNonMemberID))
+
+		ginkgo.By("Verifying the non-member process can read the baseline file but cannot modify it")
+		podD.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("su %s -c 'cat %s'", sharedMountNonMemberUser, file1))
+		podD.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("su %s -c 'echo blocked > %s'", sharedMountNonMemberUser, file1), "Permission denied")
+		podD.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("su %s -c 'echo blocked >> %s'", sharedMountNonMemberUser, file1), "Permission denied")
+		podD.VerifyExecInPodFailWithMessage(f, specs.TesterContainerName, fmt.Sprintf("su %s -c 'mkdir %s/nonmember-dir'", sharedMountNonMemberUser, sharedMountPath), "Permission denied")
+
 	})
 }

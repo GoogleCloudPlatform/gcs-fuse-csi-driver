@@ -18,13 +18,13 @@ package utils
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"k8s.io/apimachinery/pkg/util/version"
 )
 
-// TODO(amacaskill): Add test to presubmit by adding to make unit-test target.
 func TestGCSFuseBranch(t *testing.T) {
 	t.Parallel()
 	t.Run("Testing GCSFuseBranch", func(t *testing.T) {
@@ -44,7 +44,7 @@ func TestGCSFuseBranch(t *testing.T) {
 			{
 				name:              "should return branch for not valid GCSFuse version v3.3.0-gke.1",
 				gcsfuseVersionStr: "3.3.0-gke.1",
-				expectedBranch:    "v3.3.0_release",
+				expectedBranch:    "v3.3_release",
 				expectedVersion:   version.MustParseSemantic("3.3.0-gke.1"),
 			},
 		}
@@ -195,4 +195,112 @@ func TestParseConfigFlags(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestHasNodeVersionSkew(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name           string
+		clusterVersion string
+		nodeVersion    string
+		want           bool
+	}{
+		{name: "node version not set", clusterVersion: "1.35.1-gke.100", nodeVersion: "", want: false},
+		{name: "same full version", clusterVersion: "1.35.1-gke.100", nodeVersion: "1.35.1-gke.100", want: false},
+		{name: "same minor, different patch", clusterVersion: "1.35", nodeVersion: "1.35.1-gke.100", want: false},
+		{name: "different minor", clusterVersion: "1.35.1-gke.100", nodeVersion: "1.34.2-gke.200", want: true},
+		{name: "unparsable cluster version", clusterVersion: "latest", nodeVersion: "1.34", want: true},
+		{name: "empty cluster version", clusterVersion: "", nodeVersion: "1.34", want: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := hasNodeVersionSkew(tc.clusterVersion, tc.nodeVersion); got != tc.want {
+				t.Errorf("hasNodeVersionSkew(%q, %q) = %v, want %v", tc.clusterVersion, tc.nodeVersion, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGenerateTestSkipEnableGrpcByDefault(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name           string
+		apiEndpoint    string
+		clusterVersion string
+		nodeVersion    string
+		wantSkipped    bool
+	}{
+		{
+			name:           "staging at exact min version runs tests",
+			apiEndpoint:    "https://staging-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1082000",
+			wantSkipped:    false,
+		},
+		{
+			name:           "staging above min version runs tests",
+			apiEndpoint:    "https://staging-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1094000",
+			wantSkipped:    false,
+		},
+		{
+			name:           "staging above min master version with major.minor node version runs tests",
+			apiEndpoint:    "https://staging-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1094000",
+			nodeVersion:    "1.37",
+			wantSkipped:    false,
+		},
+		{
+			name:           "test above min version runs tests",
+			apiEndpoint:    "https://test-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1094000",
+			wantSkipped:    false,
+		},
+		{
+			name:           "staging2 above min version runs tests",
+			apiEndpoint:    "https://staging2-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1094000",
+			wantSkipped:    false,
+		},
+		{
+			name:           "staging below min build skips tests",
+			apiEndpoint:    "https://staging-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1040000",
+			wantSkipped:    true,
+		},
+		{
+			name:           "staging below min patch skips tests",
+			apiEndpoint:    "https://staging-container.sandbox.googleapis.com/",
+			clusterVersion: "1.37.2-gke.1803000",
+			wantSkipped:    true,
+		},
+		{
+			name:           "prod above min version still skips tests",
+			apiEndpoint:    "https://container.googleapis.com/",
+			clusterVersion: "1.37.3-gke.1094000",
+			wantSkipped:    true,
+		},
+		{
+			name:           "default empty endpoint skips tests",
+			apiEndpoint:    "",
+			clusterVersion: "1.37.3-gke.1094000",
+			wantSkipped:    true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			skip := generateTestSkip(&TestParameters{
+				UseGKEManagedDriver: true,
+				APIEndpointOverride: tc.apiEndpoint,
+				GkeClusterVersion:   tc.clusterVersion,
+				GkeNodeVersion:      tc.nodeVersion,
+			})
+			gotSkipped := strings.Contains(skip, "enable-grpc-by-default") || strings.Contains(skip, "enabled.by.default")
+			if gotSkipped != tc.wantSkipped {
+				t.Errorf("generateTestSkip() skipped=%v (skip=%q), wantSkipped=%v", gotSkipped, skip, tc.wantSkipped)
+			}
+		})
+	}
 }

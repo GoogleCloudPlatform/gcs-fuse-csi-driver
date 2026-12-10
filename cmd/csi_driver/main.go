@@ -75,6 +75,8 @@ var (
 	assumeGoodSidecarVersion       = flag.Bool("assume-good-sidecar-version", false, "Assume the sidecar version is compatible with all features in the running version of the driver.")
 	enableAutoGoMemLimit           = flag.Bool("enable-auto-gomemlimit", false, "Automatically set GOMEMLIMIT to a percentage of the container's cgroup memory limit.")
 	autoGoMemLimitRatio            = flag.Float64("auto-gomemlimit-ratio", util.GoMemLimitCgroupPercentage, "The ratio of the container's cgroup memory limit to set as GOMEMLIMIT when enable-auto-gomemlimit is enabled.")
+	enableGrpcByDefault            = flag.Bool("enable-grpc-by-default", false, "Enable gRPC by default across all VM types for new clusters.")
+	enableHWgro                    = flag.Bool("enable-hw-gro", true, "Enable hardware GRO (rx-gro-hw) and LRO on the default NIC on supported TPU v6e nodes.")
 	universeDomain                 = flag.String("universe-domain", "googleapis.com", "The universe domain. The default value is googleapis.com.")
 
 	// GCSFuse kernel params feature.
@@ -86,6 +88,7 @@ var (
 
 	// GCSFuse profiles flags.
 	enableGCSFuseProfiles         = flag.Bool("enable-gcsfuse-profiles", false, "Enable the gcsfuse profiles feature.")
+	enableGCSFuseProfilesV2       = flag.Bool("enable-gcsfuse-profiles-v2", false, "Enable gcsfuse profiles V2, which sizes caches from node resources and does not scan buckets. Only takes effect when enable-gcsfuse-profiles is true.")
 	datafluxParallelism           = flag.Int("dataflux-parallelism", 0, "Number of go routines for Dataflux lister. Defaults to 0 (10X number of available vCPUs).")
 	datafluxBatchSize             = flag.Int("dataflux-batch-size", 25000, "Batch size for Dataflux lister. Defaults to 25000.")
 	datafluxSkipDirectoryObjects  = flag.Bool("dataflux-skip-directory-objects", false, "Set to true to skip Dataflux listing objects that include files with names ending in '/'.")
@@ -94,7 +97,14 @@ var (
 	projectNumber                 = flag.String("project-number", "", "The GKE Project Number for which the cluster is deployed")
 
 	// Stream metrics export
-	streamMetricsExport = flag.Bool("stream-metrics-export", false, "Stream metrics export instead of downloading the entire content")
+	streamMetricsExport = flag.Bool("stream-metrics-export", true, "Decode and export the metrics of each mount one metric family at a time, instead of decoding the mount's entire metrics response into memory first. The driver asks the sidecar for the Prometheus protobuf delimited format, which is decoded one metric family per message; the metrics of sidecars that reply with the text format are parsed as a whole. Combined with --sequential-metrics-export, this bounds the memory usage of metrics export to roughly one metric family.")
+
+	// Sequential metrics export
+	sequentialMetricsExport = flag.Bool("sequential-metrics-export", true, "Scrape and export the metrics of each mount sequentially, one mount at a time, to bound the memory usage of metrics export. In the Prometheus text format, each metric family's HELP/TYPE lines are emitted once and its samples are written as one group per mount, so samples of a family are not contiguous.")
+
+	// GCSFuse volume metrics schema flag
+	// TODO(alleaditya): Deprecate --enable-gcsfuse-volume-metrics-schema and remove legacy k8s_pod fallback once k8s_gcs_fuse_volume rollout reaches 100%.
+	enableGcsFuseVolumeMetricsSchema = flag.Bool("enable-gcsfuse-volume-metrics-schema", false, "Enable k8s_gcs_fuse_volume Monitored Resource metrics schema for GCSFuse metrics.")
 
 	// Leader election flags.
 	leaderElection                   = flag.Bool("leader-election", false, "Enables leader election for stateful driver.")
@@ -220,7 +230,8 @@ func main() {
 
 	featureOptions := &driver.GCSDriverFeatureOptions{
 		FeatureGCSFuseProfiles: &driver.FeatureGCSFuseProfiles{
-			Enabled: *enableGCSFuseProfiles,
+			Enabled:          *enableGCSFuseProfiles,
+			EnableProfilesV2: *enableGCSFuseProfilesV2,
 			ScannerConfig: &profiles.ScannerConfig{
 				K8SClients:                       clientset,
 				CloudConfigPath:                  *cloudConfigFilePath,
@@ -237,8 +248,9 @@ func main() {
 					BatchSize:            *datafluxBatchSize,
 					SkipDirectoryObjects: *datafluxSkipDirectoryObjects,
 				},
-				ClusterLocation: *clusterLocation,
-				ProjectNumber:   *projectNumber,
+				ClusterLocation:  *clusterLocation,
+				ProjectNumber:    *projectNumber,
+				EnableProfilesV2: *enableGCSFuseProfilesV2,
 			},
 			EnableGcsfuseProfilesInternal: *enableGcsfuseProfilesInternal,
 		},
@@ -256,6 +268,9 @@ func main() {
 				return filepath.Join(util.KubeletDir, "pods", podUID, "volumes", "kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
 			},
 		},
+		EnableGrpcByDefault:              *enableGrpcByDefault,
+		EnableHWgro:                      *enableHWgro,
+		EnableGcsFuseVolumeMetricsSchema: *enableGcsFuseVolumeMetricsSchema,
 	}
 
 	var mounter mount.Interface
@@ -283,7 +298,7 @@ func main() {
 		}
 
 		if addr != "" {
-			mm = metrics.NewMetricsManager(addr, *fuseSocketDir, *maximumNumberOfCollectors, clientset, *streamMetricsExport)
+			mm = metrics.NewMetricsManager(addr, *fuseSocketDir, *maximumNumberOfCollectors, clientset, *streamMetricsExport, *sequentialMetricsExport, *enableGcsFuseVolumeMetricsSchema)
 			mm.InitializeHTTPHandler()
 		}
 	} else if *runController {
@@ -307,7 +322,10 @@ func main() {
 		if *enableSharedMount || *enableGCSFuseProfiles {
 			clientset.ConfigurePVLister(ctx, pvEventHandlerFuncs)
 			clientset.ConfigurePodLister(ctx, "", podEventHandlerFuncs)
-			clientset.ConfigurePVCLister(ctx)
+			// Only shared mount and V1 syncPod look up PVCs on the controller.
+			if *enableSharedMount || !*enableGCSFuseProfilesV2 {
+				clientset.ConfigurePVCLister(ctx)
+			}
 		}
 		if *enableSharedMount {
 			clientset.ConfigurePodTemplateLister(ctx)

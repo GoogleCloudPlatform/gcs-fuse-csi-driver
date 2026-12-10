@@ -18,8 +18,16 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os/exec"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,7 +52,53 @@ var (
 	gcsfuseProfilesMinimumVersion               = version.MustParseGeneric("1.35.1")
 	cloudProfilerMinimumVersion                 = version.MustParseGeneric("1.36.1")
 	errorFileCleanUpMinimumVersion              = version.MustParseGeneric("1.36.0")
+	enableGrpcByDefaultMinimumVersion           = version.MustParseSemantic("1.37.3-gke.1082000")
 )
+
+// Capacity Advisor settings for queryCapacityAdvice.
+// TODO(b/570275744): Clean up these settings when queryCapacityAdvice uses gcloud.
+const (
+	// prowCapacityAdvisorProject is allowlisted for STANDARD queries, which are not GA yet.
+	prowCapacityAdvisorProject = "prow-gob-internal-boskos-01"
+	capacityAdvisorEndpoint    = "https://compute.googleapis.com/compute/beta"
+	// capacityAdvisorURLFormat takes the endpoint, project and region.
+	capacityAdvisorURLFormat         = "%s/projects/%s/regions/%s/advice/capacity"
+	capacityAdvisorProvisioningModel = "STANDARD"
+	capacityAdvisorTargetShape       = "ANY_SINGLE_ZONE"
+	capacityAdvisorInstanceSelection = "instance-selection-1"
+	capacityAdvisorZonePrefix        = "zones/"
+	defaultKCPMachineType            = "e2-standard-2"
+	regionalKCPZones                 = 3
+	capacityAdvisorTimeout           = 30 * time.Second
+	// capacityAdvisorMaxErrorBytes caps how much of an error response is logged.
+	capacityAdvisorMaxErrorBytes = 4096
+	// capacityAdvisorStockoutScore is returned, with a random zone, when no zone in the region has capacity.
+	capacityAdvisorStockoutScore = 0.1
+)
+
+// capacityAdvisorFallbackRegions are the fallback regions queried by Capacity Advisor
+// (after testParams.GkeClusterRegion, which defaults to "us-central1") to mitigate stockouts.
+var capacityAdvisorFallbackRegions = []string{
+	"us-east4",
+	"us-east1",
+	"us-west1",
+	"us-west4",
+	"europe-west1",
+	"europe-west3",
+}
+
+// zbSupportedZones maps Capacity Advisor candidate regions (testParams.GkeClusterRegion and
+// capacityAdvisorFallbackRegions) to the GCE zones in that region that support GCS Zonal Buckets
+// (RAPID storage class) and have rapid_zonal_bytes quota in Boskos.
+// See: https://cloud.google.com/storage/docs/locations#location-z
+var zbSupportedZones = map[string][]string{
+	"us-central1":  {"us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"},
+	"us-east4":     {"us-east4-a", "us-east4-b", "us-east4-c"},
+	"us-east1":     {"us-east1-b", "us-east1-d"},
+	"us-west1":     {"us-west1-a", "us-west1-b", "us-west1-c"},
+	"us-west4":     {"us-west4-a", "us-west4-b", "us-west4-c"},
+	"europe-west1": {"europe-west1-b", "europe-west1-c", "europe-west1-d"},
+}
 
 // gcloudCommand constructs an exec.Cmd for a gcloud command,
 // incorporating custom command paths and default arguments from TestParameters.
@@ -75,8 +129,8 @@ func clusterDownGKE(testParams *TestParameters) error {
 }
 
 // queryRegionalStandardZones retrieves standard compute zones for a region from 'gcloud compute regions describe',
-// which naturally excludes AI-only zones, so they can be passed to Capacity Advisor via --zones.
-func queryRegionalStandardZones(testParams *TestParameters, region string) string {
+// which naturally excludes AI-only zones, so they can be passed to Capacity Advisor as distributionPolicy.zones.
+func queryRegionalStandardZones(testParams *TestParameters, region string) []string {
 	regionArgs := []string{
 		"compute", "regions", "describe", region,
 		"--format=value(zones.basename())",
@@ -88,58 +142,182 @@ func queryRegionalStandardZones(testParams *TestParameters, region string) strin
 	regionOut, err := gcloudCommand(testParams, regionArgs...).Output()
 	if err != nil {
 		klog.Warningf("Failed to query standard regional compute zones for %s: %v", region, err)
-		return ""
+		return nil
 	}
 
-	// gcloud formats list projections with semicolons, commas, or whitespace; normalize into a comma-separated list for --zones.
-	zones := strings.FieldsFunc(string(regionOut), func(r rune) bool {
+	// gcloud formats list projections with semicolons, commas, or whitespace, so split on all of them.
+	return strings.FieldsFunc(string(regionOut), func(r rune) bool {
 		return r == ';' || r == ',' || unicode.IsSpace(r)
 	})
-	return strings.Join(zones, ",")
 }
 
-// queryCapacityAdvice calls queryRegionalStandardZones to get standard GKE zones in the given region,
-// and queries Capacity Advisor to return the recommended zone and obtainability score.
-func queryCapacityAdvice(testParams *TestParameters, region string) (string, float64, error) {
-	// Note: Capacity Advisor requires --provisioning-model (supports only SPOT or FLEX_START).
-	// We use SPOT as a proxy for regional resource availability.
-	// See: https://cloud.google.com/sdk/gcloud/reference/beta/compute/advice/capacity
-	cmdArgs := []string{
-		"beta", "compute", "advice", "capacity",
-		"--region=" + region,
-		"--provisioning-model=SPOT",
-		"--size=" + strconv.Itoa(testParams.NumNodes),
-		"--instance-selection-machine-types=" + testParams.NodeMachineType,
-		"--target-distribution-shape=any-single-zone",
-		"--format=value(recommendations[0].scores.obtainability,recommendations[0].shards[0].zone.basename())",
-	}
-
-	// Restrict capacity search to standard regional compute zones to avoid non-GKE AI zones.
-	if zonesFilter := queryRegionalStandardZones(testParams, region); zonesFilter != "" {
-		cmdArgs = append(cmdArgs, "--zones="+zonesFilter)
-	}
-	if testParams.ProjectID != "" {
-		cmdArgs = append(cmdArgs, "--project="+testParams.ProjectID)
-	}
-
-	out, err := gcloudCommand(testParams, cmdArgs...).Output()
+// gcloudAccessToken returns an access token for the active gcloud account.
+// TODO(b/570275744): Remove when queryCapacityAdvice uses gcloud.
+func gcloudAccessToken(testParams *TestParameters) (string, error) {
+	out, err := gcloudCommand(testParams, "auth", "print-access-token").Output()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", 0, fmt.Errorf("failed to query capacity advice: %w, stderr: %s", err, string(exitErr.Stderr))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", fmt.Errorf("failed to get access token: %w, stderr: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
 		}
+
+		return "", fmt.Errorf("failed to get access token: %w", err)
+	}
+
+	token := strings.TrimSpace(string(out))
+	if token == "" {
+		return "", errors.New("failed to get access token: gcloud returned an empty token")
+	}
+
+	return token, nil
+}
+
+// apiErrorMessage returns the message of a Google API error response body, or else the body on one line.
+// TODO(b/570275744): Remove when queryCapacityAdvice uses gcloud.
+func apiErrorMessage(body []byte) string {
+	var apiErr struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Error.Message != "" {
+		return apiErr.Error.Message
+	}
+
+	return strings.Join(strings.Fields(string(body)), " ")
+}
+
+// querySingleCapacityAdvice sends one Capacity Advisor request for machineType x size across zones.
+// Note: gcloud does not support the STANDARD provisioning model yet, so call the API directly.
+// See: https://cloud.google.com/compute/docs/reference/rest/beta/advice/capacity
+// TODO(b/570275744): Replace the POST with gcloud command when gcloud supports STANDARD provisioning model.
+func querySingleCapacityAdvice(region, token, machineType string, size int, zones []string) (string, float64, error) {
+	zoneConfigs := make([]map[string]string, 0, len(zones))
+	for _, zone := range zones {
+		zoneConfigs = append(zoneConfigs, map[string]string{"zone": capacityAdvisorZonePrefix + zone})
+	}
+	distributionPolicy := map[string]any{
+		"targetShape": capacityAdvisorTargetShape,
+		"zones":       zoneConfigs,
+	}
+
+	// Construct request using the body that 'gcloud beta compute advice capacity' sends (verified via --log-http), but with STANDARD.
+	reqBody, err := json.Marshal(map[string]any{
+		"instanceProperties": map[string]any{
+			"scheduling": map[string]any{"provisioningModel": capacityAdvisorProvisioningModel},
+		},
+		"instanceFlexibilityPolicy": map[string]any{
+			"instanceSelections": map[string]any{
+				capacityAdvisorInstanceSelection: map[string]any{"machineTypes": []string{machineType}},
+			},
+		},
+		"distributionPolicy": distributionPolicy,
+		"size":               size,
+	})
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to marshal capacity advice request: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), capacityAdvisorTimeout)
+	defer cancel()
+
+	reqURL := fmt.Sprintf(capacityAdvisorURLFormat, capacityAdvisorEndpoint, prowCapacityAdvisorProject, region)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to create capacity advice request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
 		return "", 0, fmt.Errorf("failed to query capacity advice: %w", err)
 	}
-	klog.Infof("Capacity Advisor output for region %s: %s", region, string(out))
-	fields := strings.Fields(string(out))
-	if len(fields) < 2 {
-		return "", 0, fmt.Errorf("no zone or score returned in capacity advice: %q", string(out))
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, capacityAdvisorMaxErrorBytes))
+		return "", 0, fmt.Errorf("failed to query capacity advice: HTTP %d: %s", resp.StatusCode, apiErrorMessage(errBody))
 	}
-	score, err := strconv.ParseFloat(fields[0], 64)
+	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to parse obtainability score %q: %w", fields[0], err)
+		return "", 0, fmt.Errorf("failed to read capacity advice response: %w", err)
 	}
-	zone := fields[1]
-	return zone, score, nil
+
+	var advice struct {
+		Recommendations []struct {
+			Scores struct {
+				Obtainability float64 `json:"obtainability"`
+			} `json:"scores"`
+			Shards []struct {
+				Zone string `json:"zone"`
+			} `json:"shards"`
+		} `json:"recommendations"`
+	}
+	if err := json.Unmarshal(respBody, &advice); err != nil {
+		return "", 0, fmt.Errorf("failed to parse capacity advice response %q: %w", respBody, err)
+	}
+
+	// Check for a zone and a score above the stockout threshold.
+	recs := advice.Recommendations
+	if len(recs) == 0 || len(recs[0].Shards) == 0 || recs[0].Shards[0].Zone == "" {
+		return "", 0, fmt.Errorf("no zone or score returned in capacity advice: %q", respBody)
+	}
+	if recs[0].Scores.Obtainability <= capacityAdvisorStockoutScore {
+		return "", 0, fmt.Errorf("no zone has capacity (obtainability %.2f)", recs[0].Scores.Obtainability)
+	}
+	// The zone is a URL, so keep only its name.
+	return path.Base(recs[0].Shards[0].Zone), recs[0].Scores.Obtainability, nil
+}
+
+// queryCapacityAdvice returns the recommended zone and obtainability score for control plane and worker nodes.
+func queryCapacityAdvice(testParams *TestParameters, region, token string) (string, float64, error) {
+	standardZones := queryRegionalStandardZones(testParams, region)
+	if len(standardZones) < regionalKCPZones {
+		return "", 0, fmt.Errorf("fewer than %d standard zones in region %q", regionalKCPZones, region)
+	}
+
+	// Restrict capacity search to valid target zones in the region (ZB-supported zones for ZB runs,
+	// or standard regional compute zones excluding AI-only zones for non-ZB runs).
+	nodeZones := standardZones
+	if testParams.EnableZB {
+		nodeZones = zbSupportedZones[region]
+	}
+	if len(nodeZones) == 0 {
+		return "", 0, fmt.Errorf("no valid target zones available in region %q (enableZB=%t)", region, testParams.EnableZB)
+	}
+
+	// Autopilot picks its own node machine types and zones, so only Standard clusters check worker capacity.
+	bestNodeZone, nodeScore := "", 1.0
+	if !testParams.UseGKEAutopilot {
+		var err error
+		bestNodeZone, nodeScore, err = querySingleCapacityAdvice(region, token, testParams.NodeMachineType, testParams.NumNodes, nodeZones)
+		if err != nil {
+			return "", 0, err
+		}
+	}
+
+	// Control plane picks 3 zones with capacity in 1 region, so require at least 3 such zones
+	// and use the 3rd-highest score.
+	var kcpScores []float64
+	for _, z := range standardZones {
+		_, score, err := querySingleCapacityAdvice(region, token, defaultKCPMachineType, 1, []string{z})
+		if err != nil {
+			klog.Warningf("Control plane (%s) capacity check failed for zone %q in %q: %v", defaultKCPMachineType, z, region, err)
+			continue
+		}
+		kcpScores = append(kcpScores, score)
+	}
+	if len(kcpScores) < regionalKCPZones {
+		return "", 0, fmt.Errorf("only %d of %d zones in %q have control plane (%s) capacity, need %d", len(kcpScores), len(standardZones), region, defaultKCPMachineType, regionalKCPZones)
+	}
+	slices.Sort(kcpScores)
+	kcpScore := kcpScores[len(kcpScores)-regionalKCPZones]
+
+	score := min(nodeScore, kcpScore)
+	klog.Infof("Capacity Advisor for region %q: zone=%q, obtainability=%.2f (worker=%.2f, controlPlane=%.2f)", region, bestNodeZone, score, nodeScore, kcpScore)
+
+	return bestNodeZone, score, nil
 }
 
 func clusterUpGKE(testParams *TestParameters) error {
@@ -156,24 +334,14 @@ func clusterUpGKE(testParams *TestParameters) error {
 		klog.Infof("Skipping gcloud components update for local run.")
 	}
 
-	// Fall back across candidate regions to mitigate stockouts; Zonal Buckets
-	// are pinned to testParams.GkeClusterRegion (which defaults to us-central1).
-	// For standard clusters, testParams.GkeClusterRegion is prioritized first,
-	// followed by candidate fallback regions with typically lower contention.
+	// Fall back across candidate regions to mitigate stockouts.
+	// testParams.GkeClusterRegion (which defaults to us-central1) is prioritized first,
+	// followed by capacityAdvisorFallbackRegions with typically lower contention.
 	candidateRegions := []string{testParams.GkeClusterRegion}
-	if !testParams.EnableZB {
-		fallbackRegions := []string{
-			"us-east4",
-			"us-east1",
-			"us-west1",
-			"us-west4",
-			"europe-west1",
-			"europe-west3",
-		}
-		for _, r := range fallbackRegions {
-			if r != testParams.GkeClusterRegion {
-				candidateRegions = append(candidateRegions, r)
-			}
+	for _, r := range capacityAdvisorFallbackRegions {
+		// Avoid duplicating GkeClusterRegion, and for ZB runs skip fallback regions without ZB support (e.g. europe-west3).
+		if r != testParams.GkeClusterRegion && (!testParams.EnableZB || len(zbSupportedZones[r]) > 0) {
+			candidateRegions = append(candidateRegions, r)
 		}
 	}
 
@@ -188,14 +356,19 @@ func clusterUpGKE(testParams *TestParameters) error {
 		}
 		var results []capacityResult
 
-		for _, region := range candidateRegions {
-			zone, score, err := queryCapacityAdvice(testParams, region)
-			if err != nil {
-				klog.Warningf("Capacity Advisor query failed for region %q: %v", region, err)
-				continue
+		// The access token is valid for every region, so fetch it once.
+		// TODO(b/570275744): Remove the token fetch when queryCapacityAdvice uses gcloud.
+		if token, err := gcloudAccessToken(testParams); err != nil {
+			klog.Warningf("Skipping Capacity Advisor queries: %v", err)
+		} else {
+			for _, region := range candidateRegions {
+				zone, score, err := queryCapacityAdvice(testParams, region, token)
+				if err != nil {
+					klog.Warningf("Capacity Advisor query failed for region %q: %v", region, err)
+					continue
+				}
+				results = append(results, capacityResult{region: region, zone: zone, score: score})
 			}
-			klog.Infof("Capacity Advisor for region %q: zone=%q, obtainability=%.2f", region, zone, score)
-			results = append(results, capacityResult{region: region, zone: zone, score: score})
 		}
 
 		if len(results) > 0 {
@@ -211,11 +384,12 @@ func clusterUpGKE(testParams *TestParameters) error {
 			}
 			klog.Infof("Selecting highest-scoring region %q (zone: %q, score: %.2f)", best.region, best.zone, best.score)
 
-			// Note: Updating GkeClusterRegion here implicitly updates the
+			// Note: Updating GkeClusterRegion (and GkeClusterZone for ZB) here implicitly updates the
 			// --test-bucket-location passed to Ginkgo. This ensures that the
 			// GCS buckets created during tests are co-located in this fallback
-			// region, preventing cross-region data transfer.
+			// region/zone, preventing cross-region or cross-zone data transfer.
 			testParams.GkeClusterRegion = best.region
+			testParams.GkeClusterZone = best.zone
 			// Autopilot manages node placement dynamically across zones within the region,
 			// so --node-locations is only applied to Standard clusters.
 			if !testParams.UseGKEAutopilot {
@@ -315,10 +489,40 @@ func clusterUpGKE(testParams *TestParameters) error {
 	return nil
 }
 
+// hasNodeVersionSkew reports whether the node version is set and has a
+// different major.minor version than the cluster. If either version can't be
+// parsed, it returns true.
+func hasNodeVersionSkew(clusterVersion, nodeVersion string) bool {
+	if !isVariableSet(nodeVersion) {
+		return false
+	}
+	cv, err := version.ParseGeneric(clusterVersion)
+	if err != nil {
+		return true
+	}
+	nv, err := version.ParseGeneric(nodeVersion)
+	if err != nil {
+		return true
+	}
+	return cv.Major() != nv.Major() || cv.Minor() != nv.Minor()
+}
+
+// parseVersionForComparison uses ParseSemantic when minVersion includes a pre-release
+// suffix (e.g., "-gke.1082000") since ParseGeneric ignores pre-release build numbers;
+// otherwise it uses ParseGeneric so existing Major.Minor.Patch comparisons are preserved.
+func parseVersionForComparison(v string, minVersion *version.Version) (*version.Version, error) {
+	if minVersion != nil && minVersion.PreRelease() != "" {
+		if parsed, err := version.ParseSemantic(v); err == nil {
+			return parsed, nil
+		}
+	}
+	return version.ParseGeneric(v)
+}
+
 func ClusterAtLeastMinVersion(clusterVersion, nodeVersion string, minVersion *version.Version) (bool, error) {
 	supportsFeature := false
 	if clusterVersion != "" {
-		parsedClusterVersion, err := version.ParseGeneric(clusterVersion)
+		parsedClusterVersion, err := parseVersionForComparison(clusterVersion, minVersion)
 		if err != nil {
 			return false, err
 		}
@@ -326,7 +530,7 @@ func ClusterAtLeastMinVersion(clusterVersion, nodeVersion string, minVersion *ve
 			supportsFeature = true
 
 			if nodeVersion != "" {
-				parsedNodeVersion, err := version.ParseGeneric(nodeVersion)
+				parsedNodeVersion, err := parseVersionForComparison(nodeVersion, minVersion)
 				if err != nil {
 					return false, err
 				}

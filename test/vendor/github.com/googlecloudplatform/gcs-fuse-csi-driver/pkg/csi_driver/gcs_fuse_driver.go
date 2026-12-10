@@ -41,6 +41,7 @@ const DefaultName = "gcsfuse.csi.storage.gke.io"
 
 type FeatureGCSFuseProfiles struct {
 	Enabled                       bool
+	EnableProfilesV2              bool
 	ScannerConfig                 *profiles.ScannerConfig
 	EnableGcsfuseProfilesInternal bool
 	Scanner                       *profiles.Scanner
@@ -61,10 +62,13 @@ type SharedMountOptions struct {
 }
 
 type GCSDriverFeatureOptions struct {
-	EnableGCSFuseKernelParams bool
-	FeatureGCSFuseProfiles    *FeatureGCSFuseProfiles
-	GoMemLimitOptions         *GoMemLimitOptions
-	SharedMountOptions        *SharedMountOptions
+	EnableGCSFuseKernelParams        bool
+	FeatureGCSFuseProfiles           *FeatureGCSFuseProfiles
+	GoMemLimitOptions                *GoMemLimitOptions
+	SharedMountOptions               *SharedMountOptions
+	EnableGrpcByDefault              bool
+	EnableHWgro                      bool
+	EnableGcsFuseVolumeMetricsSchema bool
 }
 
 type GCSDriverConfig struct {

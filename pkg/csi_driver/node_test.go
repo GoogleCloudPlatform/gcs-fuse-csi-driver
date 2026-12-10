@@ -27,16 +27,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/auth"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/storage"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/metrics"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
+	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	"golang.org/x/net/context"
+	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -44,6 +50,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	mount "k8s.io/mount-utils"
@@ -52,6 +59,11 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/proto/mounter"
+)
+
+const (
+	testIPv4PodCIDR = "10.88.0.0/24"
+	testIPv6PodCIDR = "fd20::/112"
 )
 
 var testVolumeCapability = &csi.VolumeCapability{
@@ -861,6 +873,282 @@ func TestNodePublishVolumeEnableAutoGoMemLimit(t *testing.T) {
 						tc.expectedOptions, missingOpts, actualOpts)
 				}
 			}
+		})
+	}
+}
+
+func TestNodePublishVolumeEnableGrpcByDefault(t *testing.T) {
+	t.Parallel()
+
+	// nonNativeIstio rewrites the fake Pod, which runs gke-gcsfuse-sidecar as a regular container, so that
+	// gke-gcsfuse-sidecar is an init container and istio-init runs after it.
+	nonNativeIstio := func(annotations map[string]string) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			pod.Spec.InitContainers = []corev1.Container{
+				webhook.GetSidecarContainerSpec(webhook.FakeConfig(), nil),
+				{Name: "istio-init"},
+			}
+			pod.Spec.Containers = []corev1.Container{{Name: "app"}}
+			pod.Annotations = annotations
+		}
+	}
+
+	testCases := []struct {
+		name                     string
+		enableGrpcByDefault      bool
+		assumeGoodSidecarVersion bool
+		machineType              string
+		kubeletVersion           string
+		podCIDRs                 []string
+		userMountOptions         string
+		configurePod             func(*corev1.Pod)
+		expectedOptions          []string
+		unexpectedOptions        []string
+	}{
+		{
+			name:                     "feature flag enabled, sidecar version supported, no user overrides, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag disabled, sidecar version supported, no user overrides, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version not supported, no user overrides, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: false,
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag disabled, sidecar version not supported on unsupported ct6e-standard-4t, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: false,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version supported, user specifies client-protocol=http1, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "client-protocol=http1",
+			expectedOptions:          []string{"client-protocol=http1", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version supported, user specifies client-protocol=grpc, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "client-protocol=grpc",
+			expectedOptions:          []string{"client-protocol=grpc", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version supported, user specifies gcs-connection:client-protocol:http1, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "gcs-connection:client-protocol:http1",
+			expectedOptions:          []string{"gcs-connection:client-protocol:http1", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version supported, user specifies enable-grpc-by-default=true, expect flag present without duplicate",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "enable-grpc-by-default=true",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, sidecar version supported, user specifies enable-grpc-by-default=false, expect user override respected",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "enable-grpc-by-default=false",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on unsupported ct6e-standard-4t, user specifies enable-grpc-by-default=true, expect user override respected",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			userMountOptions:         "enable-grpc-by-default=true",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with supported GKE nodepool version, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1552000",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with unsupported GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with missing GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with unparseable GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "not-a-semver",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with unsupported GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with non-GKE OSS kubelet version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.38.0",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with supported GKE nodepool version, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1552000",
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag disabled, istio-init after gke-gcsfuse-sidecar without DirectPath exclusions, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			configurePod:             nonNativeIstio(nil),
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, istio-init after gke-gcsfuse-sidecar with DirectPath exclusions, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			configurePod: nonNativeIstio(map[string]string{
+				"traffic.sidecar.istio.io/excludeOutboundPorts":    "443",
+				"traffic.sidecar.istio.io/excludeOutboundIPRanges": "169.254.169.254/32,34.126.0.0/18,2001:4860:8040::/42",
+			}),
+			expectedOptions:   []string{"enable-grpc-by-default=true"},
+			unexpectedOptions: []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, istio-init after gke-gcsfuse-sidecar on IPv4-only node with wider IPv4 exclusion and no IPv6 exclusion, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			podCIDRs:                 []string{testIPv4PodCIDR},
+			configurePod: nonNativeIstio(map[string]string{
+				"traffic.sidecar.istio.io/excludeOutboundPorts":    "443",
+				"traffic.sidecar.istio.io/excludeOutboundIPRanges": "169.254.169.254/32,34.126.0.0/16",
+			}),
+			expectedOptions:   []string{"enable-grpc-by-default=true"},
+			unexpectedOptions: []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, istio-init after gke-gcsfuse-sidecar on dual-stack node without IPv6 exclusion, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			podCIDRs:                 []string{testIPv4PodCIDR, testIPv6PodCIDR},
+			configurePod: nonNativeIstio(map[string]string{
+				"traffic.sidecar.istio.io/excludeOutboundPorts":    "443",
+				"traffic.sidecar.istio.io/excludeOutboundIPRanges": "169.254.169.254/32,34.126.0.0/18",
+			}),
+			expectedOptions:   []string{"enable-grpc-by-default=false"},
+			unexpectedOptions: []string{"enable-grpc-by-default=true"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testTargetPath, cleanup := setupTestTargetPath(t)
+			defer cleanup()
+
+			volumeContext := map[string]string{
+				VolumeContextKeyPodName:      "test-pod",
+				VolumeContextKeyPodNamespace: "test-ns",
+			}
+			if tc.userMountOptions != "" {
+				volumeContext[VolumeContextKeyMountOptions] = tc.userMountOptions
+			}
+
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:         testVolumeID,
+				TargetPath:       testTargetPath,
+				VolumeCapability: testVolumeCapability,
+				VolumeContext:    volumeContext,
+			}
+			fakeMounter := mount.NewFakeMounter([]mount.MountPoint{})
+
+			fc := clientset.NewFakeClientset()
+			if tc.configurePod != nil {
+				pod, err := fc.GetPod("test-ns", "test-pod")
+				if err != nil {
+					t.Fatalf("failed to get fake pod: %v", err)
+				}
+				tc.configurePod(pod)
+			}
+			if tc.machineType != "" || tc.kubeletVersion != "" || len(tc.podCIDRs) > 0 {
+				fc.CreateNode(clientset.FakeNodeConfig{
+					IsWorkloadIdentityEnabled: true,
+					MachineType:               tc.machineType,
+					KubeletVersion:            tc.kubeletVersion,
+					PodCIDRs:                  tc.podCIDRs,
+				})
+			}
+
+			driver := initTestDriver(t, fakeMounter, fc)
+			s, _ := driver.config.StorageServiceManager.SetupService(t.Context(), nil, "")
+			if _, err := s.CreateBucket(t.Context(), &storage.ServiceBucket{Name: testVolumeID}); err != nil {
+				t.Fatalf("failed to create the fake bucket: %v", err)
+			}
+
+			driver.config.FeatureOptions.EnableGrpcByDefault = tc.enableGrpcByDefault
+			driver.config.AssumeGoodSidecarVersion = tc.assumeGoodSidecarVersion
+			ns, ok := newNodeServer(driver, fakeMounter).(*nodeServer)
+			if !ok {
+				t.Fatal("failed to cast NodeServer to *nodeServer")
+			}
+
+			_, err := ns.NodePublishVolume(t.Context(), req)
+			if err != nil {
+				t.Fatalf("failed to publish volume: %v", err)
+			}
+
+			validateMountPoint(t, fakeMounter, &mount.MountPoint{
+				Device: testVolumeID,
+				Path:   testTargetPath,
+				Type:   "fuse",
+				Opts:   tc.expectedOptions,
+			}, tc.unexpectedOptions)
 		})
 	}
 }
@@ -2086,125 +2374,173 @@ func TestNodePublishVolumeAssertMetricsCollectorRegistration(t *testing.T) {
 		},
 	}
 
-	testCases := []volumeTestCase{
+	flagOptions := []struct {
+		name         string
+		enableSchema *bool
+		expectSchema bool
+	}{
 		{
-			name:                        "should register collector for 1 gcsfuse ephemeral volume",
-			totalEphemeralVolumeCount:   1,
-			gcsFuseEphemeralVolumeCount: 1,
-			expectCollectorRegistered:   true,
+			name:         "default (EnableGcsFuseVolumeMetricsSchema not set, defaults to false)",
+			enableSchema: nil,
+			expectSchema: false,
 		},
 		{
-			name:                         "should register collector for 1 gcsfuse persistent volume",
-			totalPersistentVolumeCount:   1,
-			gcsFusePersistentVolumeCount: 1,
-			expectCollectorRegistered:    true,
+			name:         "EnableGcsFuseVolumeMetricsSchema=true",
+			enableSchema: ptr.To(true),
+			expectSchema: true,
 		},
 		{
-			name:                         "should register collector for a mix of gcsfuse volumes",
-			totalEphemeralVolumeCount:    2,
-			totalPersistentVolumeCount:   2,
-			gcsFuseEphemeralVolumeCount:  1,
-			gcsFusePersistentVolumeCount: 1,
-			expectCollectorRegistered:    true,
-		},
-		{
-			name:                        "should register collector for 10 gcsfuse ephemeral volumes",
-			totalEphemeralVolumeCount:   10,
-			gcsFuseEphemeralVolumeCount: 10,
-			expectCollectorRegistered:   true,
-		},
-		{
-			name:                         "should register collector for 10 gcsfuse persistent volumes",
-			totalPersistentVolumeCount:   10,
-			gcsFusePersistentVolumeCount: 10,
-			expectCollectorRegistered:    true,
-		},
-		{
-			name:                         "should register collector for a mix of 10 gcsfuse volumes",
-			totalEphemeralVolumeCount:    5,
-			totalPersistentVolumeCount:   5,
-			gcsFuseEphemeralVolumeCount:  5,
-			gcsFusePersistentVolumeCount: 5,
-			expectCollectorRegistered:    true,
-		},
-		{
-			name:                        "should not register collector for 11 gcsfuse ephemeral volumes",
-			totalEphemeralVolumeCount:   11,
-			gcsFuseEphemeralVolumeCount: 11,
-			expectCollectorRegistered:   false,
-		},
-		{
-			name:                         "should not register collector for 11 gcsfuse persistent volumes",
-			totalPersistentVolumeCount:   11,
-			gcsFusePersistentVolumeCount: 11,
-			expectCollectorRegistered:    false,
-		},
-		{
-			name:                         "should not register collector for a mix of 11 gcsfuse volumes",
-			totalEphemeralVolumeCount:    6,
-			totalPersistentVolumeCount:   5,
-			gcsFuseEphemeralVolumeCount:  6,
-			gcsFusePersistentVolumeCount: 5,
-			expectCollectorRegistered:    false,
-		},
-		{
-			name:                         "should register collector with other non gcsfuse volumes",
-			totalEphemeralVolumeCount:    5,
-			totalPersistentVolumeCount:   5,
-			gcsFuseEphemeralVolumeCount:  2,
-			gcsFusePersistentVolumeCount: 2,
-			expectCollectorRegistered:    true,
-		},
-		{
-			name:                         "should not register collector with other non gcsfuse volumes when gcsfuse volumes exceeds limit",
-			totalEphemeralVolumeCount:    15,
-			totalPersistentVolumeCount:   15,
-			gcsFuseEphemeralVolumeCount:  6,
-			gcsFusePersistentVolumeCount: 5,
-			expectCollectorRegistered:    false,
+			name:         "EnableGcsFuseVolumeMetricsSchema=false",
+			enableSchema: ptr.To(false),
+			expectSchema: false,
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Setup mock clientset
-			fakeClientSet := clientset.NewFakeClientset()
-			volumes := createVolumesTestCase(fakeClientSet, tc)
-
-			fakeClientSet.AddPodVolumes(volumes)
-			// Setup node server
-			testEnv := initTestNodeServerWithCustomClientset(t, fakeClientSet, false)
-			ns, ok := testEnv.ns.(*nodeServer)
-			if !ok {
-				t.Fatalf("Failed to cast NodeServer to *nodeServer")
+	for _, flagOpt := range flagOptions {
+		t.Run(flagOpt.name, func(t *testing.T) {
+			testCases := []struct {
+				name                         string
+				totalEphemeralVolumeCount    int
+				totalPersistentVolumeCount   int
+				gcsFuseEphemeralVolumeCount  int
+				gcsFusePersistentVolumeCount int
+				expectCollectorRegistered    bool
+			}{
+				{
+					name:                        "should register collector for 1 gcsfuse ephemeral volume",
+					totalEphemeralVolumeCount:   1,
+					gcsFuseEphemeralVolumeCount: 1,
+					expectCollectorRegistered:   true,
+				},
+				{
+					name:                         "should register collector for 1 gcsfuse persistent volume",
+					totalPersistentVolumeCount:   1,
+					gcsFusePersistentVolumeCount: 1,
+					expectCollectorRegistered:    true,
+				},
+				{
+					name:                         "should register collector for a mix of gcsfuse volumes",
+					totalEphemeralVolumeCount:    2,
+					totalPersistentVolumeCount:   2,
+					gcsFuseEphemeralVolumeCount:  1,
+					gcsFusePersistentVolumeCount: 1,
+					expectCollectorRegistered:    true,
+				},
+				{
+					name:                        "should register collector for 10 gcsfuse ephemeral volumes",
+					totalEphemeralVolumeCount:   10,
+					gcsFuseEphemeralVolumeCount: 10,
+					expectCollectorRegistered:   true,
+				},
+				{
+					name:                         "should register collector for 10 gcsfuse persistent volumes",
+					totalPersistentVolumeCount:   10,
+					gcsFusePersistentVolumeCount: 10,
+					expectCollectorRegistered:    true,
+				},
+				{
+					name:                         "should register collector for a mix of 10 gcsfuse volumes",
+					totalEphemeralVolumeCount:    5,
+					totalPersistentVolumeCount:   5,
+					gcsFuseEphemeralVolumeCount:  5,
+					gcsFusePersistentVolumeCount: 5,
+					expectCollectorRegistered:    true,
+				},
+				{
+					name:                        "11 gcsfuse ephemeral volumes",
+					totalEphemeralVolumeCount:   11,
+					gcsFuseEphemeralVolumeCount: 11,
+					expectCollectorRegistered:   flagOpt.expectSchema,
+				},
+				{
+					name:                         "11 gcsfuse persistent volumes",
+					totalPersistentVolumeCount:   11,
+					gcsFusePersistentVolumeCount: 11,
+					expectCollectorRegistered:    flagOpt.expectSchema,
+				},
+				{
+					name:                         "mix of 11 gcsfuse volumes",
+					totalEphemeralVolumeCount:    6,
+					totalPersistentVolumeCount:   5,
+					gcsFuseEphemeralVolumeCount:  6,
+					gcsFusePersistentVolumeCount: 5,
+					expectCollectorRegistered:    flagOpt.expectSchema,
+				},
+				{
+					name:                         "should register collector with other non gcsfuse volumes",
+					totalEphemeralVolumeCount:    5,
+					totalPersistentVolumeCount:   5,
+					gcsFuseEphemeralVolumeCount:  2,
+					gcsFusePersistentVolumeCount: 2,
+					expectCollectorRegistered:    true,
+				},
+				{
+					name:                         "mix with non gcsfuse volumes when total volume count is 11 or higher but gcsfuse volume count is 11",
+					totalEphemeralVolumeCount:    15,
+					totalPersistentVolumeCount:   15,
+					gcsFuseEphemeralVolumeCount:  6,
+					gcsFusePersistentVolumeCount: 5,
+					expectCollectorRegistered:    flagOpt.expectSchema,
+				},
 			}
-			ns.driver.config.Name = csiDriverName
 
-			// Setup metrics manager
-			mm := metrics.NewFakeMetricsManager()
-			ns.driver.config.MetricsManager = mm
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					fakeClientSet := clientset.NewFakeClientset()
+					if pod, err := fakeClientSet.GetPod("", ""); err == nil && pod != nil {
+						pod.Labels = map[string]string{
+							"jobset.sigs.k8s.io/jobset-name": "my-test-jobset",
+						}
+					}
+					volumes := createVolumesTestCase(fakeClientSet, volumeTestCase{
+						totalEphemeralVolumeCount:    tc.totalEphemeralVolumeCount,
+						totalPersistentVolumeCount:   tc.totalPersistentVolumeCount,
+						gcsFuseEphemeralVolumeCount:  tc.gcsFuseEphemeralVolumeCount,
+						gcsFusePersistentVolumeCount: tc.gcsFusePersistentVolumeCount,
+					})
 
-			// Update request
-			req := proto.Clone(baseReq).(*csi.NodePublishVolumeRequest)
+					fakeClientSet.AddPodVolumes(volumes)
+					testEnv := initTestNodeServerWithCustomClientset(t, fakeClientSet, false)
+					ns, ok := testEnv.ns.(*nodeServer)
+					if !ok {
+						t.Fatalf("Failed to cast NodeServer to *nodeServer")
+					}
+					ns.driver.config.Name = csiDriverName
+					if flagOpt.enableSchema != nil {
+						ns.driver.config.FeatureOptions.EnableGcsFuseVolumeMetricsSchema = *flagOpt.enableSchema
+					}
 
-			// Call NodePublishVolume
-			_, err := ns.NodePublishVolume(context.Background(), req)
-			if err != nil {
-				// The fake clientset does not have the pod annotations,
-				// which will cause the sidecar check to fail.
-				if !strings.Contains(err.Error(), "failed to find the sidecar container in Pod spec") {
-					t.Fatalf("NodePublishVolume() failed: %v", err)
-				}
-			}
+					mm := metrics.NewFakeMetricsManager()
+					ns.driver.config.MetricsManager = mm
 
-			// Assertions
-			collectors := mm.GetCollectors()
-			_, collectorRegistered := collectors[testTargetPath]
-			if tc.expectCollectorRegistered && !collectorRegistered {
-				t.Error("expected metrics collector to be registered, but it was not")
-			}
-			if !tc.expectCollectorRegistered && collectorRegistered {
-				t.Error("expected metrics collector not to be registered, but it was")
+					req := proto.Clone(baseReq).(*csi.NodePublishVolumeRequest)
+
+					_, err := ns.NodePublishVolume(context.Background(), req)
+					if err != nil {
+						if !strings.Contains(err.Error(), "failed to find the sidecar container in Pod spec") {
+							t.Fatalf("NodePublishVolume() failed: %v", err)
+						}
+					}
+
+					collectors := mm.GetCollectors()
+					_, collectorRegistered := collectors[testTargetPath]
+					if tc.expectCollectorRegistered && !collectorRegistered {
+						t.Errorf("expected metrics collector to be registered, but it was not")
+					}
+					if !tc.expectCollectorRegistered && collectorRegistered {
+						t.Errorf("expected metrics collector not to be registered, but it was")
+					}
+					if tc.expectCollectorRegistered {
+						details := mm.GetCollectorDetails()[testTargetPath]
+						expectedType, expectedName := "", ""
+						if flagOpt.expectSchema {
+							expectedType, expectedName = "jobset", "my-test-jobset"
+						}
+						if details.ControllerType != expectedType || details.ControllerName != expectedName {
+							t.Errorf("expected controller (%q, %q), got (%q, %q)", expectedType, expectedName, details.ControllerType, details.ControllerName)
+						}
+					}
+				})
 			}
 		})
 	}
@@ -2299,13 +2635,14 @@ func TestNodePublishVolumeForSharedMount(t *testing.T) {
 	podUID := types.UID(podName)
 
 	cases := []struct {
-		name              string
-		reqBuilder        func(t *testing.T, targetPath, stagingPath string) *csi.NodePublishVolumeRequest
-		setupClient       func() *clientset.FakeClientset
-		errorFileContent  string
-		targetPathMounted bool
-		expectErrCode     codes.Code
-		expectedBindOpts  []string
+		name                             string
+		reqBuilder                       func(t *testing.T, targetPath, stagingPath string) *csi.NodePublishVolumeRequest
+		setupClient                      func() *clientset.FakeClientset
+		enableGcsFuseVolumeMetricsSchema bool
+		errorFileContent                 string
+		targetPathMounted                bool
+		expectErrCode                    codes.Code
+		expectedBindOpts                 []string
 	}{
 		{
 			name: "invalid volume capability - should return InvalidArgument error",
@@ -2403,6 +2740,37 @@ func TestNodePublishVolumeForSharedMount(t *testing.T) {
 				return fc
 			},
 			expectErrCode: codes.OK,
+		},
+		{
+			name: "valid request with EnableGcsFuseVolumeMetricsSchema=true - should succeed",
+			reqBuilder: func(t *testing.T, targetPath, stagingPath string) *csi.NodePublishVolumeRequest {
+				return &csi.NodePublishVolumeRequest{
+					VolumeId:          testVolumeID,
+					VolumeCapability:  testVolumeCapability,
+					TargetPath:        targetPath,
+					StagingTargetPath: stagingPath,
+					VolumeContext: map[string]string{
+						VolumeContextSharedNodeMount: "true",
+					},
+					PublishContext: map[string]string{
+						PublishContextKeyMounterPodName:      podName,
+						PublishContextKeyMounterPodNamespace: podNamespace,
+					},
+				}
+			},
+			setupClient: func() *clientset.FakeClientset {
+				fc := clientset.NewFakeClientset()
+				fc.CreatePod(clientset.FakePodConfig{
+					Name:         podName,
+					Namespace:    podNamespace,
+					UID:          podUID,
+					PodStatus:    &corev1.PodStatus{Phase: corev1.PodRunning},
+					IsMounterPod: true,
+				})
+				return fc
+			},
+			enableGcsFuseVolumeMetricsSchema: true,
+			expectErrCode:                    codes.OK,
 		},
 		{
 			name: "missing staging path - should return InvalidArgument error",
@@ -3066,6 +3434,9 @@ func TestNodePublishVolumeForSharedMount(t *testing.T) {
 			ns.driver.config.FeatureOptions.SharedMountOptions.EmptyDirBasePath = func(uid string) string {
 				return filepath.Join(tempDir, uid)
 			}
+			ns.driver.config.FeatureOptions.EnableGcsFuseVolumeMetricsSchema = tc.enableGcsFuseVolumeMetricsSchema
+			mm := metrics.NewFakeMetricsManager()
+			ns.driver.config.MetricsManager = mm
 
 			// Create error file if specified
 			if tc.errorFileContent != "" {
@@ -3100,6 +3471,9 @@ func TestNodePublishVolumeForSharedMount(t *testing.T) {
 			} else {
 				if err != nil {
 					t.Errorf("Got error %q, expected error nil", err)
+				}
+				if _, ok := mm.GetCollectors()[testStagingPath]; !ok {
+					t.Errorf("Expected metrics collector to be registered on staging path %q", testStagingPath)
 				}
 
 				// Verify actual flags captured on the fake mounter match expectations
@@ -3225,6 +3599,223 @@ func TestNodeStageVolumeEnableAutoGoMemLimit(t *testing.T) {
 			stageReq := newTestNodeStageVolumeRequest(testStagingPath, podName, podNamespace, extraVC)
 
 			_, err := ns.NodeStageVolume(context.Background(), stageReq)
+			if err != nil {
+				t.Fatalf("NodeStageVolume failed: %v", err)
+			}
+			defer func() {
+				if vs, ok := ns.volumeStateStore.Load(testStagingPath); ok && vs != nil {
+					if vs.GCSFuseKernelMonitorState.CancelFunc != nil {
+						vs.GCSFuseKernelMonitorState.CancelFunc()
+					}
+				}
+			}()
+
+			if mounterServer.req == nil {
+				t.Fatalf("expected mounterServer.req to be non-nil, but got nil")
+			}
+			validateMountOptions(t, mounterServer.req.MountOptions, tc.expectedOptions, tc.unexpectedOptions)
+		})
+	}
+}
+
+func TestNodeStageVolumeEnableGrpcByDefault(t *testing.T) {
+	nodeID := "test-node"
+	volID := testVolumeID
+	podNamespace := "test-ns"
+	podName := createMounterPodName(nodeID, volID)
+	podUID := types.UID(podName)
+
+	cases := []struct {
+		name                     string
+		enableGrpcByDefault      bool
+		assumeGoodSidecarVersion bool
+		machineType              string
+		kubeletVersion           string
+		userMountOptions         string
+		expectedOptions          []string
+		unexpectedOptions        []string
+	}{
+		{
+			name:                     "feature flag enabled, mounter pod image supported, no user overrides, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag disabled, mounter pod image supported, no user overrides, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image not supported, no user overrides, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: false,
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag disabled, mounter pod image not supported on unsupported ct6e-standard-4t, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: false,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image supported, user specifies client-protocol=http1, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "client-protocol=http1",
+			expectedOptions:          []string{"client-protocol=http1", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image supported, user specifies client-protocol=grpc, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "client-protocol=grpc",
+			expectedOptions:          []string{"client-protocol=grpc", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image supported, user specifies gcs-connection:client-protocol:http1, expect both flags passed",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "gcs-connection:client-protocol:http1",
+			expectedOptions:          []string{"gcs-connection:client-protocol:http1", "enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image supported, user specifies enable-grpc-by-default=true, expect flag present without duplicate",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "enable-grpc-by-default=true",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled, mounter pod image supported, user specifies enable-grpc-by-default=false, expect user override respected",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			userMountOptions:         "enable-grpc-by-default=false",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on unsupported ct6e-standard-4t, user specifies enable-grpc-by-default=true, expect user override respected",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			userMountOptions:         "enable-grpc-by-default=true",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with supported GKE nodepool version, expect enable-grpc-by-default=true",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1552000",
+			expectedOptions:          []string{"enable-grpc-by-default=true"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=false"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with unsupported GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with missing GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag enabled on ct6e-standard-4t with unparseable GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      true,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "not-a-semver",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with unsupported GKE nodepool version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1551999",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with non-GKE OSS kubelet version, expect enable-grpc-by-default=false",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.38.0",
+			expectedOptions:          []string{"enable-grpc-by-default=false"},
+			unexpectedOptions:        []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:                     "feature flag disabled on ct6e-standard-4t with supported GKE nodepool version, expect no enable-grpc-by-default",
+			enableGrpcByDefault:      false,
+			assumeGoodSidecarVersion: true,
+			machineType:              "ct6e-standard-4t",
+			kubeletVersion:           "v1.37.1-gke.1552000",
+			unexpectedOptions:        []string{"enable-grpc-by-default=true", "enable-grpc-by-default=false"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testStagingPath, cleanupStaging := setupTestStagingPath(t)
+			defer cleanupStaging()
+
+			sharedMountOptions, mounterServer := setupSharedMountOptions(t, podUID)
+
+			fc := clientset.NewFakeClientset()
+			if tc.machineType != "" || tc.kubeletVersion != "" {
+				fc.CreateNode(clientset.FakeNodeConfig{
+					IsWorkloadIdentityEnabled: true,
+					MachineType:               tc.machineType,
+					KubeletVersion:            tc.kubeletVersion,
+				})
+			}
+			fc.CreatePod(clientset.FakePodConfig{
+				Name:         podName,
+				Namespace:    podNamespace,
+				UID:          podUID,
+				PodStatus:    &corev1.PodStatus{Phase: corev1.PodRunning},
+				IsMounterPod: true,
+			})
+
+			fakeMounter := mount.NewFakeMounter([]mount.MountPoint{})
+
+			testEnv := initTestNodeServerWithCustomClientset(t, fc, false)
+			ns, ok := testEnv.ns.(*nodeServer)
+			if !ok {
+				t.Fatalf("Failed to cast NodeServer to *nodeServer")
+			}
+			ns.mounter = fakeMounter
+
+			ns.driver.config.FeatureOptions.EnableGrpcByDefault = tc.enableGrpcByDefault
+			ns.driver.config.AssumeGoodSidecarVersion = tc.assumeGoodSidecarVersion
+			ns.driver.config.FeatureOptions.SharedMountOptions = sharedMountOptions
+
+			var extraVC map[string]string
+			if tc.userMountOptions != "" {
+				extraVC = map[string]string{VolumeContextKeyMountOptions: tc.userMountOptions}
+			}
+			stageReq := newTestNodeStageVolumeRequest(testStagingPath, podName, podNamespace, extraVC)
+
+			_, err := ns.NodeStageVolume(t.Context(), stageReq)
 			if err != nil {
 				t.Fatalf("NodeStageVolume failed: %v", err)
 			}
@@ -4088,5 +4679,2125 @@ func TestNodeStageVolumeMounterPodOOM(t *testing.T) {
 	st, ok := status.FromError(err)
 	if !ok || st.Code() != codes.ResourceExhausted {
 		t.Fatalf("Expected error code ResourceExhausted, got %v (err: %v)", st.Code(), err)
+	}
+}
+
+type fakeFailingMounter struct {
+	*mount.FakeMounter
+
+	mountErr error
+}
+
+func (f *fakeFailingMounter) Mount(source, target, fstype string, options []string) error {
+	if f.mountErr != nil {
+		return f.mountErr
+	}
+	return f.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func TestNodePublishVolumeEnableHWgro(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name                string
+		enableGrpcByDefault bool
+		enableHWgro         bool
+		disableHWGRO        string
+		machineType         string
+		kubeletVersion      string
+		enableHWgroErr      error
+		mountErr            error
+		alreadyMounted      bool
+		wantErr             bool
+		wantHWgroCalls      int
+	}{
+		{
+			name:                "enables HWgro on supported TPU v6e node when both flags are enabled",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro when disableHWGRO volume attribute is true",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "true",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on republish when disableHWGRO volume attribute is true",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "true",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			alreadyMounted:      true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro when disableHWGRO volume attribute is false",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "false",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "returns error when disableHWGRO volume attribute is invalid bool",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "invalid-bool",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantErr:             true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with older skewed GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1551999",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with missing GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with unparseable GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "not-a-semver",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro when enableHWgro is false",
+			enableGrpcByDefault: true,
+			enableHWgro:         false,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on non-v6e machine type",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "n2-standard-8",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "HWgro error is logged and does not fail NodePublishVolume",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			enableHWgroErr:      errors.New("mock ethtool error"),
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "already mounted targetPath triggers HWgro on republish when not yet done",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			alreadyMounted:      true,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "does not enable HWgro when mount fails",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			mountErr:            errors.New("mock mount failure"),
+			wantErr:             true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on supported TPU v6e node even when enableGrpcByDefault is false",
+			enableGrpcByDefault: false,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro on unsupported TPU v6e node when enableGrpcByDefault is false",
+			enableGrpcByDefault: false,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1551999",
+			wantHWgroCalls:      0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			targetPath, cleanup := setupTestTargetPath(t)
+			t.Cleanup(cleanup)
+
+			fc := clientset.NewFakeClientset()
+			fc.CreateNode(clientset.FakeNodeConfig{
+				IsWorkloadIdentityEnabled: true,
+				MachineType:               tc.machineType,
+				KubeletVersion:            tc.kubeletVersion,
+			})
+			if tc.alreadyMounted {
+				fc.CreatePod(clientset.FakePodConfig{
+					Name:         "test-pod",
+					Namespace:    "test-ns",
+					PodStatus:    &corev1.PodStatus{Phase: corev1.PodRunning},
+					IsMounterPod: false,
+				})
+			}
+
+			var mountPoints []mount.MountPoint
+			if tc.alreadyMounted {
+				mountPoints = []mount.MountPoint{{Device: testVolumeID, Path: targetPath, Type: FuseMountType}}
+			}
+			fakeMounter := mount.NewFakeMounter(mountPoints)
+			var mounterIface mount.Interface = fakeMounter
+			if tc.mountErr != nil {
+				mounterIface = &fakeFailingMounter{FakeMounter: fakeMounter, mountErr: tc.mountErr}
+			}
+
+			driver := initTestDriver(t, fakeMounter, fc)
+			s, _ := driver.config.StorageServiceManager.SetupService(t.Context(), nil, "")
+			if _, err := s.CreateBucket(t.Context(), &storage.ServiceBucket{Name: testVolumeID}); err != nil {
+				t.Fatalf("failed to create the fake bucket: %v", err)
+			}
+
+			driver.config.FeatureOptions.EnableGrpcByDefault = tc.enableGrpcByDefault
+			driver.config.FeatureOptions.EnableHWgro = tc.enableHWgro
+			driver.config.AssumeGoodSidecarVersion = true
+			ns := newNodeServer(driver, mounterIface).(*nodeServer)
+
+			nwMgr := driver.config.NetworkManager.(*fakeNetworkManager)
+			nwMgr.enableHWgroFunc = func() error { return tc.enableHWgroErr }
+
+			volContext := map[string]string{
+				VolumeContextKeyPodName:      "test-pod",
+				VolumeContextKeyPodNamespace: "test-ns",
+			}
+			if tc.disableHWGRO != "" {
+				volContext[VolumeContextKeyDisableHWGRO] = tc.disableHWGRO
+			}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:         testVolumeID,
+				TargetPath:       targetPath,
+				VolumeCapability: testVolumeCapability,
+				VolumeContext:    volContext,
+			}
+
+			_, err := ns.NodePublishVolume(t.Context(), req)
+			ns.enableHWgroWg.Wait()
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NodePublishVolume error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got := nwMgr.getEnableHWgroCalls(); got != tc.wantHWgroCalls {
+				t.Errorf("enableHWgroCalls = %d, want %d", got, tc.wantHWgroCalls)
+			}
+		})
+	}
+}
+
+func TestNodeStageVolumeEnableHWgro(t *testing.T) {
+	t.Parallel()
+
+	nodeID := "test-node"
+	volID := testVolumeID
+	podNamespace := "test-ns"
+	podName := createMounterPodName(nodeID, volID)
+	podUID := types.UID(podName)
+
+	testCases := []struct {
+		name                string
+		enableGrpcByDefault bool
+		enableHWgro         bool
+		disableHWGRO        string
+		machineType         string
+		kubeletVersion      string
+		enableHWgroErr      error
+		mountErr            error
+		alreadyMounted      bool
+		wantErr             bool
+		wantHWgroCalls      int
+	}{
+		{
+			name:                "enables HWgro on supported TPU v6e node when both flags are enabled",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro when disableHWGRO volume attribute is true",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "true",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on restage when disableHWGRO volume attribute is true",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "true",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			alreadyMounted:      true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro when disableHWGRO volume attribute is false",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "false",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "returns error when disableHWGRO volume attribute is invalid bool",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			disableHWGRO:        "invalid-bool",
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantErr:             true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with older skewed GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1551999",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with missing GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on TPU v6e node with unparseable GKE nodepool version",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "not-a-semver",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro when enableHWgro is false",
+			enableGrpcByDefault: true,
+			enableHWgro:         false,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "HWgro error is logged and does not fail NodeStageVolume",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			enableHWgroErr:      errors.New("mock ethtool error"),
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "already mounted stagingPath triggers HWgro on restage when not yet done",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			alreadyMounted:      true,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "does not enable HWgro when shared mount fails",
+			enableGrpcByDefault: true,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			mountErr:            errors.New("mock shared mount failure"),
+			wantErr:             true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on supported TPU v6e node even when enableGrpcByDefault is false",
+			enableGrpcByDefault: false,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro on unsupported TPU v6e node when enableGrpcByDefault is false",
+			enableGrpcByDefault: false,
+			enableHWgro:         true,
+			machineType:         "ct6e-standard-4t",
+			kubeletVersion:      "v1.37.1-gke.1551999",
+			wantHWgroCalls:      0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			stagingPath, cleanupStaging := setupTestStagingPath(t)
+			t.Cleanup(cleanupStaging)
+
+			sharedMountOptions, mounterServer := setupSharedMountOptions(t, podUID)
+			if tc.mountErr != nil {
+				mounterServer.mountFunc = func(_ *mounter.MountRequest) error { return tc.mountErr }
+			}
+
+			fc := clientset.NewFakeClientset()
+			fc.CreateNode(clientset.FakeNodeConfig{
+				IsWorkloadIdentityEnabled: true,
+				MachineType:               tc.machineType,
+				KubeletVersion:            tc.kubeletVersion,
+			})
+			fc.CreatePod(clientset.FakePodConfig{
+				Name:         podName,
+				Namespace:    podNamespace,
+				UID:          podUID,
+				PodStatus:    &corev1.PodStatus{Phase: corev1.PodRunning},
+				IsMounterPod: true,
+			})
+
+			var mountPoints []mount.MountPoint
+			if tc.alreadyMounted {
+				mountPoints = []mount.MountPoint{{Device: testVolumeID, Path: stagingPath, Type: FuseMountType}}
+			}
+			testEnv := initTestNodeServerWithCustomClientset(t, fc, false)
+			ns := testEnv.ns.(*nodeServer)
+			ns.mounter = mount.NewFakeMounter(mountPoints)
+			ns.driver.config.FeatureOptions.EnableGrpcByDefault = tc.enableGrpcByDefault
+			ns.driver.config.FeatureOptions.EnableHWgro = tc.enableHWgro
+			ns.driver.config.AssumeGoodSidecarVersion = true
+			ns.driver.config.FeatureOptions.SharedMountOptions = sharedMountOptions
+			testEnv.nwMgr.enableHWgroFunc = func() error { return tc.enableHWgroErr }
+
+			var extraVolContext map[string]string
+			if tc.disableHWGRO != "" {
+				extraVolContext = map[string]string{
+					VolumeContextKeyDisableHWGRO: tc.disableHWGRO,
+				}
+			}
+			stageReq := newTestNodeStageVolumeRequest(stagingPath, podName, podNamespace, extraVolContext)
+			_, err := ns.NodeStageVolume(t.Context(), stageReq)
+			ns.enableHWgroWg.Wait()
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NodeStageVolume error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got := testEnv.nwMgr.getEnableHWgroCalls(); got != tc.wantHWgroCalls {
+				t.Errorf("enableHWgroCalls = %d, want %d", got, tc.wantHWgroCalls)
+			}
+		})
+	}
+}
+
+func TestNodePublishVolumeForSharedMountEnableHWgro(t *testing.T) {
+	t.Parallel()
+
+	nodeID := "test-node"
+	volID := testVolumeID
+	podNamespace := "test-ns"
+	podName := createMounterPodName(nodeID, volID)
+	podUID := types.UID(podName)
+
+	testCases := []struct {
+		name                string
+		enableGrpcByDefault bool
+		disableHWGRO        string
+		profilesEnabled     bool
+		profilesV2          bool
+		storageClassName    string
+		getPVErr            error
+		skipPVAnnotations   bool
+		scParameters        map[string]string
+		kubeletVersion      string
+		targetPathMounted   bool
+		wantErr             bool
+		wantHWgroCalls      int
+	}{
+		{
+			name:                "enables HWgro on shared mount publish when not yet done",
+			enableGrpcByDefault: true,
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro on shared mount publish when disableHWGRO is true",
+			enableGrpcByDefault: true,
+			disableHWGRO:        "true",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on shared mount publish when profile StorageClass has disableHWGRO true",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on shared mount publish when profile StorageClass has disableHWGRO true even if PV scanner annotations are missing",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			skipPVAnnotations:   true,
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantErr:             false,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on shared mount publish when profile PV is missing scanner annotations and StorageClass does not disable HWgro",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			skipPVAnnotations:   true,
+			scParameters:        map[string]string{},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantErr:             false,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "enables HWgro on shared mount publish when volumeContext disableHWGRO false overrides StorageClass disableHWGRO true",
+			enableGrpcByDefault: true,
+			disableHWGRO:        "false",
+			profilesEnabled:     true,
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantErr:             false,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro on shared mount republish when disableHWGRO is true",
+			enableGrpcByDefault: true,
+			disableHWGRO:        "true",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on shared mount publish when disableHWGRO is false",
+			enableGrpcByDefault: true,
+			disableHWGRO:        "false",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "returns error on shared mount publish when disableHWGRO is invalid bool",
+			enableGrpcByDefault: true,
+			disableHWGRO:        "invalid-bool",
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantErr:             true,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on shared mount republish (targetPath already mounted) when not yet done",
+			enableGrpcByDefault: true,
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   true,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "enables HWgro on shared mount publish when enableGrpcByDefault is false on supported TPU v6e",
+			enableGrpcByDefault: false,
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   false,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "enables HWgro on shared mount republish when enableGrpcByDefault is false on supported TPU v6e",
+			enableGrpcByDefault: false,
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			targetPathMounted:   true,
+			wantHWgroCalls:      1,
+		},
+		{
+			name:                "skips HWgro on shared mount publish when GKE nodepool version is unsupported",
+			enableGrpcByDefault: false,
+			kubeletVersion:      "v1.37.1-gke.1551999",
+			targetPathMounted:   false,
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on shared mount publish under V2 using storageClassName from VolumeContext without GetPV",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			profilesV2:          true,
+			storageClassName:    "test-sc",
+			getPVErr:            errors.New("unexpected GetPV call"),
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "skips HWgro on shared mount publish under V2 by falling back to GetPV when storageClassName is absent from VolumeContext",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			profilesV2:          true,
+			skipPVAnnotations:   true,
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      0,
+		},
+		{
+			name:                "enables HWgro on shared mount publish under V1 when storageClassName is only in VolumeContext and PV is absent",
+			enableGrpcByDefault: true,
+			profilesEnabled:     true,
+			storageClassName:    "test-sc",
+			getPVErr:            apierrors.NewNotFound(corev1.Resource("persistentvolumes"), "node-publish"),
+			scParameters:        map[string]string{"disableHWGRO": "true"},
+			kubeletVersion:      "v1.37.1-gke.1552000",
+			wantHWgroCalls:      1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			targetPath, cleanupTarget := setupTestTargetPath(t)
+			t.Cleanup(cleanupTarget)
+			stagingPath, cleanupStaging := setupTestStagingPath(t)
+			t.Cleanup(cleanupStaging)
+
+			fc := clientset.NewFakeClientset()
+			fc.CreateNode(clientset.FakeNodeConfig{
+				IsWorkloadIdentityEnabled: true,
+				MachineType:               "ct6e-standard-4t",
+				KubeletVersion:            tc.kubeletVersion,
+			})
+			fc.CreatePod(clientset.FakePodConfig{
+				Name:         podName,
+				Namespace:    podNamespace,
+				UID:          podUID,
+				PodStatus:    &corev1.PodStatus{Phase: corev1.PodRunning},
+				IsMounterPod: true,
+			})
+			if tc.profilesEnabled {
+				var pvAnnotations map[string]string
+				if !tc.skipPVAnnotations {
+					pvAnnotations = map[string]string{
+						"gke-gcsfuse/bucket-scan-num-objects":      "1000",
+						"gke-gcsfuse/bucket-scan-total-size-bytes": "1000000",
+						"gke-gcsfuse/bucket-scan-location-type":    "regional",
+					}
+				}
+				fc.CreatePV(clientset.FakePVConfig{
+					Name:         "node-publish",
+					VolumeHandle: volID,
+					SCName:       "test-sc",
+					Annotations:  pvAnnotations,
+				})
+				fc.CreateSC(clientset.FakeSCConfig{
+					Name: "test-sc",
+					Labels: map[string]string{
+						"gke-gcsfuse/profile": "true",
+					},
+					Parameters: tc.scParameters,
+				})
+			}
+			fc.GetPVErr = tc.getPVErr
+
+			testEnv := initTestNodeServerWithCustomClientset(t, fc, false)
+			ns := testEnv.ns.(*nodeServer)
+			tempDir := t.TempDir()
+			ns.driver.config.FeatureOptions.SharedMountOptions.EmptyDirBasePath = func(uid string) string {
+				return filepath.Join(tempDir, uid)
+			}
+			ns.driver.config.FeatureOptions.EnableGrpcByDefault = tc.enableGrpcByDefault
+			ns.driver.config.FeatureOptions.EnableHWgro = true
+			ns.driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled = tc.profilesEnabled
+			ns.driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 = tc.profilesV2
+			ns.driver.config.AssumeGoodSidecarVersion = true
+
+			mountPoints := []mount.MountPoint{{Device: volID, Path: stagingPath, Type: FuseMountType}}
+			if tc.targetPathMounted {
+				mountPoints = append(mountPoints, mount.MountPoint{Device: volID, Path: targetPath, Type: FuseMountType})
+			}
+			testEnv.fm.MountPoints = mountPoints
+
+			volContext := map[string]string{
+				VolumeContextSharedNodeMount: "true",
+			}
+			if tc.disableHWGRO != "" {
+				volContext[VolumeContextKeyDisableHWGRO] = tc.disableHWGRO
+			}
+			if tc.storageClassName != "" {
+				volContext[webhook.GcsfuseStorageClassNameVolumeAttribute] = tc.storageClassName
+			}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:          volID,
+				VolumeCapability:  testVolumeCapability,
+				TargetPath:        targetPath,
+				StagingTargetPath: stagingPath,
+				VolumeContext:     volContext,
+				PublishContext: map[string]string{
+					PublishContextKeyMounterPodName:      podName,
+					PublishContextKeyMounterPodNamespace: podNamespace,
+				},
+			}
+
+			_, err := ns.NodePublishVolume(t.Context(), req)
+			ns.enableHWgroWg.Wait()
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NodePublishVolume error = %v, wantErr %v", err, tc.wantErr)
+			}
+
+			if got := testEnv.nwMgr.getEnableHWgroCalls(); got != tc.wantHWgroCalls {
+				t.Errorf("enableHWgroCalls = %d, want %d", got, tc.wantHWgroCalls)
+			}
+		})
+	}
+}
+
+func TestEnableHWgroIfApplicable(t *testing.T) {
+	t.Parallel()
+
+	newNode := func(machineType, kubeletVersion string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "test-node",
+				Labels: map[string]string{clientset.MachineTypeKey: machineType},
+			},
+			Status: corev1.NodeStatus{
+				NodeInfo: corev1.NodeSystemInfo{KubeletVersion: kubeletVersion},
+			},
+		}
+	}
+	validNode := newNode("ct6e-standard-4t", "v1.37.1-gke.1552000")
+	supportedImage := "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1000.0.0-gke.0"
+	unsupportedImage := "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1.20.0-gke.0"
+
+	testCases := []struct {
+		name         string
+		features     *GCSDriverFeatureOptions
+		node         *corev1.Node
+		mounterImage string
+		disableHWGRO bool
+		nilNwMgr     bool
+		wantCalls    int
+	}{
+		{
+			name:         "enables HWgro when all conditions are met on ct6e-standard-4t",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         validNode,
+			mounterImage: supportedImage,
+			wantCalls:    1,
+		},
+		{
+			name:         "skips when disableHWGRO is true",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         validNode,
+			mounterImage: supportedImage,
+			disableHWGRO: true,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when EnableHWgro is false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: false},
+			node:         validNode,
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "enables HWgro on supported ct6e-standard-4t even when EnableGrpcByDefault is false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false, EnableHWgro: true},
+			node:         validNode,
+			mounterImage: supportedImage,
+			wantCalls:    1,
+		},
+		{
+			name:         "skips when EnableGrpcByDefault is false and GKE nodepool version is unsupported",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false, EnableHWgro: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when FeatureOptions is nil",
+			features:     nil,
+			node:         validNode,
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips on non-TPU v6e machine type",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when GKE nodepool version is unsupported",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when sidecar version is unsupported",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         validNode,
+			mounterImage: unsupportedImage,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when network manager is nil",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         validNode,
+			mounterImage: supportedImage,
+			nilNwMgr:     true,
+			wantCalls:    0,
+		},
+		{
+			name:         "skips when node is nil",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			node:         nil,
+			mounterImage: supportedImage,
+			wantCalls:    0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			nwMgr := &fakeNetworkManager{}
+			var mgr NetworkManager = nwMgr
+			if tc.nilNwMgr {
+				mgr = nil
+			}
+			ns := &nodeServer{
+				driver: &GCSDriver{config: &GCSDriverConfig{FeatureOptions: tc.features}},
+				nwMgr:  mgr,
+			}
+
+			ns.enableHWgroIfApplicable(tc.node, tc.mounterImage, tc.disableHWGRO)
+			ns.enableHWgroWg.Wait()
+
+			if got := nwMgr.getEnableHWgroCalls(); got != tc.wantCalls {
+				t.Errorf("enableHWgroCalls = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestEnableHWgroIfApplicableConcurrencyAndRetry(t *testing.T) {
+	t.Parallel()
+
+	validNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "test-node",
+			Labels: map[string]string{clientset.MachineTypeKey: "ct6e-standard-4t"},
+		},
+		Status: corev1.NodeStatus{
+			NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.37.1-gke.1552000"},
+		},
+	}
+	supportedImage := "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1000.0.0-gke.0"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var attempt atomic.Int32
+	nwMgr := &fakeNetworkManager{
+		enableHWgroFunc: func() error {
+			if attempt.Add(1) == 1 {
+				close(started)
+				<-release
+				return errors.New("transient EBUSY")
+			}
+			return nil
+		},
+	}
+	ns := &nodeServer{
+		driver: &GCSDriver{
+			config: &GCSDriverConfig{
+				FeatureOptions: &GCSDriverFeatureOptions{EnableGrpcByDefault: true, EnableHWgro: true},
+			},
+		},
+		nwMgr: nwMgr,
+	}
+
+	// First attempt starts in background; concurrent call while in-flight is skipped.
+	ns.enableHWgroIfApplicable(validNode, supportedImage, false)
+	<-started
+	ns.enableHWgroIfApplicable(validNode, supportedImage, false)
+	close(release)
+	ns.enableHWgroWg.Wait()
+
+	if got := nwMgr.getEnableHWgroCalls(); got != 1 {
+		t.Fatalf("enableHWgroCalls after in-flight failure = %d, want 1", got)
+	}
+
+	// Next call retries and succeeds; third call is a latched no-op.
+	ns.enableHWgroIfApplicable(validNode, supportedImage, false)
+	ns.enableHWgroWg.Wait()
+	ns.enableHWgroIfApplicable(validNode, supportedImage, false)
+	ns.enableHWgroWg.Wait()
+
+	if got := nwMgr.getEnableHWgroCalls(); got != 2 {
+		t.Errorf("enableHWgroCalls after retry and latch = %d, want 2", got)
+	}
+}
+
+func TestIsNodeSupportedForGrpcByDefault(t *testing.T) {
+	t.Parallel()
+
+	newNode := func(machineType, kubeletVersion string) *corev1.Node {
+		var labels map[string]string
+		if machineType != "" {
+			labels = map[string]string{clientset.MachineTypeKey: machineType}
+		}
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "test-node",
+				Labels: labels,
+			},
+			Status: corev1.NodeStatus{
+				NodeInfo: corev1.NodeSystemInfo{
+					KubeletVersion: kubeletVersion,
+				},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name string
+		node *corev1.Node
+		want bool
+	}{
+		{
+			name: "node is nil returns false",
+			node: nil,
+			want: false,
+		},
+		{
+			name: "node missing machine-type label returns false",
+			node: newNode("", "v1.37.1-gke.1552000"),
+			want: false,
+		},
+		{
+			name: "non-TPU v6e machine type with empty kubelet version returns true",
+			node: newNode("n2-standard-8", ""),
+			want: true,
+		},
+		{
+			name: "other TPU generation (v5e) returns true",
+			node: newNode("ct5lp-hightpu-4t", "v1.34.0-gke.1000"),
+			want: true,
+		},
+		{
+			name: "TPU v6e machine type with supported kubelet version returns true",
+			node: newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			want: true,
+		},
+		{
+			name: "TPU v6e machine type with 1.38 GKE kubelet version returns true",
+			node: newNode("ct6e-standard-4t", "v1.38.0-gke.0"),
+			want: true,
+		},
+		{
+			name: "TPU v6e machine type with unsupported kubelet version returns false",
+			node: newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			want: false,
+		},
+		{
+			name: "TPU v6e machine type with non-GKE OSS kubelet version returns false",
+			node: newNode("ct6e-standard-4t", "v1.38.0"),
+			want: false,
+		},
+		{
+			name: "TPU v6e machine type with missing kubelet version returns false",
+			node: newNode("ct6e-standard-4t", ""),
+			want: false,
+		},
+		{
+			name: "TPU v6e machine type with unparseable kubelet version returns false",
+			node: newNode("ct6e-standard-4t", "not-a-semver"),
+			want: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ns := &nodeServer{}
+
+			if got := ns.isNodeSupportedForGrpcByDefault(tc.node); got != tc.want {
+				t.Errorf("isNodeSupportedForGrpcByDefault() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsPodSupportedForGrpcByDefault(t *testing.T) {
+	t.Parallel()
+
+	// The annotation names and values are written out, as in a Pod manifest, so that the test also checks
+	// the names and values that the driver looks for.
+	const (
+		excludePorts    = "traffic.sidecar.istio.io/excludeOutboundPorts"
+		excludeIPRanges = "traffic.sidecar.istio.io/excludeOutboundIPRanges"
+		ipv4Ranges      = "169.254.169.254/32,34.126.0.0/18"
+		allIPRanges     = "169.254.169.254/32,34.126.0.0/18,2001:4860:8040::/42"
+	)
+	// newPod returns a Pod with the given annotations and with init containers of the given names, in order.
+	newPod := func(annotations map[string]string, initContainers ...string) *corev1.Pod {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns", Annotations: annotations}}
+		for _, name := range initContainers {
+			pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{Name: name})
+		}
+		return pod
+	}
+	// istioAfterSidecar returns a Pod with the given annotations on which istio-init runs after gke-gcsfuse-sidecar.
+	istioAfterSidecar := func(annotations map[string]string) *corev1.Pod {
+		return newPod(annotations, webhook.GcsFuseSidecarName, "istio-init")
+	}
+	hostNetworkIstioAfterSidecar := func(annotations map[string]string) *corev1.Pod {
+		pod := istioAfterSidecar(annotations)
+		pod.Spec.HostNetwork = true
+
+		return pod
+	}
+	newNodeWithCIDRs := func(podCIDRs ...string) *corev1.Node {
+		return &corev1.Node{Spec: corev1.NodeSpec{PodCIDRs: podCIDRs}}
+	}
+	ipv4Node := newNodeWithCIDRs(testIPv4PodCIDR)
+	dualStackNode := newNodeWithCIDRs(testIPv4PodCIDR, "2600:1900:4000:1::/112")
+	ipv6OnlyNode := newNodeWithCIDRs(testIPv6PodCIDR)
+
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		node *corev1.Node
+		want bool
+	}{
+		{
+			name: "pod is nil returns false",
+			pod:  nil,
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "gke-gcsfuse-sidecar init container without Istio returns true",
+			pod:  newPod(nil, webhook.GcsFuseSidecarName),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init without gke-gcsfuse-sidecar init container returns true",
+			pod:  newPod(nil, "istio-init"),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init before gke-gcsfuse-sidecar without exclusions returns true",
+			pod:  newPod(nil, "istio-init", "istio-proxy", webhook.GcsFuseSidecarName),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-validation of Istio CNI after gke-gcsfuse-sidecar without exclusions returns true",
+			pod:  newPod(nil, webhook.GcsFuseSidecarName, "istio-validation"),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar without exclusions returns false",
+			pod:  istioAfterSidecar(nil),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with only port 443 excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443"}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with only the IP ranges excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludeIPRanges: allIPRanges}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar without the metadata server range excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "34.126.0.0/18,2001:4860:8040::/42"}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar without the DirectPath IPv4 range excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,2001:4860:8040::/42"}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on dual-stack node without the DirectPath IPv6 range excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on IPv6-only node without the DirectPath IPv6 range excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: ipv6OnlyNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on nil node without the DirectPath IPv6 range excluded fails closed and returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: nil,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on node with empty PodCIDRs without the DirectPath IPv6 range excluded fails closed and returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: &corev1.Node{},
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on node with unparseable PodCIDR without the DirectPath IPv6 range excluded fails closed and returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: newNodeWithCIDRs(testIPv4PodCIDR, "not-a-cidr"),
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on node with IPv4-mapped IPv6 PodCIDR without the DirectPath IPv6 range excluded fails closed and returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: newNodeWithCIDRs("::ffff:10.88.0.0/120"),
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on hostNetwork pod on IPv4 node without the DirectPath IPv6 range excluded fails closed and returns false",
+			pod:  hostNetworkIstioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on hostNetwork pod on IPv4 node with all DirectPath ranges excluded returns true",
+			pod:  hostNetworkIstioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: allIPRanges}),
+			node: ipv4Node,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on IPv4-only node without the DirectPath IPv6 range excluded returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: ipv4Node,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar on node with singular IPv4 PodCIDR without the DirectPath IPv6 range excluded returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: ipv4Ranges}),
+			node: &corev1.Node{Spec: corev1.NodeSpec{PodCIDR: testIPv4PodCIDR}},
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with a wider range covering the DirectPath IPv4 range returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,34.126.0.0/16,2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with wider ranges covering all DirectPath IPv4 and IPv6 ranges returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.0.0/16,34.0.0.0/8,2001:4860::/32"}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with catch-all 0.0.0.0/0 and ::/0 exclusions returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "0.0.0.0/0,::/0"}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with non-canonical IPv6 spelling and non-zero host bits in wider CIDR returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,34.126.1.5/16,2001:4860:8040:0::/42"}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with only 0.0.0.0/0 on dual-stack node returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "0.0.0.0/0"}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with narrower /19 instead of the DirectPath IPv4 /18 range returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,34.126.0.0/19,2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with narrower /43 instead of the DirectPath IPv6 /42 range returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,34.126.0.0/18,2001:4860:8040::/43"}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with adjacent 34.126.64.0/18 instead of 34.126.0.0/18 returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,34.126.64.0/18,2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with 134.126.0.0/18 instead of the DirectPath IPv4 range returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254/32,134.126.0.0/18,2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with wildcard * in excludeOutboundIPRanges returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "*"}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with bare IP missing prefix length returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "169.254.169.254,34.126.0.0/18"}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with port 8443 instead of port 443 excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "8443", excludeIPRanges: allIPRanges}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with port 4430 instead of port 443 excluded returns false",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "4430", excludeIPRanges: allIPRanges}),
+			node: ipv4Node,
+			want: false,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with port 443 and the IP ranges excluded returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: allIPRanges}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with other entries and spaces in the exclusions returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "8080, 443", excludeIPRanges: "10.0.0.0/8, 169.254.169.254/32, 34.126.0.0/18, 2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: true,
+		},
+		{
+			name: "istio-init after gke-gcsfuse-sidecar with unparseable entry alongside valid DirectPath exclusions returns true",
+			pod:  istioAfterSidecar(map[string]string{excludePorts: "443", excludeIPRanges: "invalid-cidr, 169.254.169.254/32, 34.126.0.0/18, 2001:4860:8040::/42"}),
+			node: dualStackNode,
+			want: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isPodSupportedForGrpcByDefault(tc.pod, tc.node); got != tc.want {
+				t.Errorf("isPodSupportedForGrpcByDefault() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAppendGrpcByDefaultOptions(t *testing.T) {
+	t.Parallel()
+
+	supportedImage := "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1000.0.0-gke.0"
+	unsupportedImage := "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1.20.0-gke.0"
+	newNode := func(machineType, kubeletVersion string) *corev1.Node {
+		var labels map[string]string
+		if machineType != "" {
+			labels = map[string]string{clientset.MachineTypeKey: machineType}
+		}
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "test-node",
+				Labels: labels,
+			},
+			Status: corev1.NodeStatus{
+				NodeInfo: corev1.NodeSystemInfo{
+					KubeletVersion: kubeletVersion,
+				},
+			},
+		}
+	}
+
+	// istioAfterSidecarPod runs istio-init after gke-gcsfuse-sidecar and does not exclude DirectPath traffic
+	// from Istio redirection, so isPodSupportedForGrpcByDefault returns false for it.
+	istioAfterSidecarPod := &corev1.Pod{
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: webhook.GcsFuseSidecarName}, {Name: "istio-init"}}},
+	}
+	istioIPv4ExclusionsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				"traffic.sidecar.istio.io/excludeOutboundPorts":    "443",
+				"traffic.sidecar.istio.io/excludeOutboundIPRanges": "169.254.169.254/32,34.126.0.0/18",
+			},
+		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: webhook.GcsFuseSidecarName}, {Name: "istio-init"}}},
+	}
+	ipv4OnlyNode := newNode("n2-standard-8", "v1.37.1-gke.1552000")
+	ipv4OnlyNode.Spec.PodCIDRs = []string{testIPv4PodCIDR}
+	dualStackNode := newNode("n2-standard-8", "v1.37.1-gke.1552000")
+	dualStackNode.Spec.PodCIDRs = []string{testIPv4PodCIDR, testIPv6PodCIDR}
+
+	testCases := []struct {
+		name         string
+		features     *GCSDriverFeatureOptions
+		pod          *corev1.Pod
+		node         *corev1.Node
+		mounterImage string
+		mountOptions []string
+		want         []string
+	}{
+		{
+			name:         "nil FeatureOptions does not append flag",
+			features:     nil,
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"ro"},
+		},
+		{
+			name:         "unsupported sidecar version on supported node does not append flag",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			mounterImage: unsupportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"ro"},
+		},
+		{
+			name:         "unsupported sidecar version on unsupported TPU v6e node does not append flag",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: unsupportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"ro"},
+		},
+		{
+			name:         "supported TPU v6e GKE version with EnableGrpcByDefault=true appends enable-grpc-by-default=true",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			want:         []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:         "older skewed TPU v6e GKE version with EnableGrpcByDefault=true appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "missing TPU v6e GKE version with EnableGrpcByDefault=true appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", ""),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "unparseable TPU v6e GKE version with EnableGrpcByDefault=true appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", "not-a-semver"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "missing machine-type label with EnableGrpcByDefault=true fails closed by appending enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "nil node with EnableGrpcByDefault=true fails closed by appending enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         nil,
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "older skewed TPU v6e GKE version with EnableGrpcByDefault=false appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "non-GKE OSS TPU v6e kubelet version with EnableGrpcByDefault=false appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("ct6e-standard-4t", "v1.38.0"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "missing machine-type label with EnableGrpcByDefault=false fails closed by appending enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "nil node with EnableGrpcByDefault=false fails closed by appending enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         nil,
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "driver flag disabled on supported TPU v6e does not append flag",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"ro"},
+		},
+		{
+			name:         "non-TPU v6e node with EnableGrpcByDefault=true appends enable-grpc-by-default=true regardless of kubelet version",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			want:         []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:         "non-TPU v6e node with empty kubelet version and EnableGrpcByDefault=true appends enable-grpc-by-default=true",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("n2-standard-8", ""),
+			mounterImage: supportedImage,
+			want:         []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:         "other TPU generation (v5e) with EnableGrpcByDefault=true appends enable-grpc-by-default=true without GKE version gate",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct5lp-hightpu-4t", "v1.34.0-gke.1000"),
+			mounterImage: supportedImage,
+			want:         []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:         "driver flag disabled on non-TPU v6e node does not append flag",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"ro"},
+		},
+		{
+			name:         "explicit enable-grpc-by-default=false in mountOptions is preserved when driver would append true",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro", "enable-grpc-by-default=false"},
+			want:         []string{"ro", "enable-grpc-by-default=false"},
+		},
+		{
+			name:         "explicit enable-grpc-by-default=true in mountOptions is preserved when driver would append false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			node:         newNode("ct6e-standard-4t", "v1.37.1-gke.1551999"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro", "enable-grpc-by-default=true"},
+			want:         []string{"ro", "enable-grpc-by-default=true"},
+		},
+		{
+			name:         "bare enable-grpc-by-default in mountOptions is preserved without appending duplicate flag",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"enable-grpc-by-default"},
+			want:         []string{"enable-grpc-by-default"},
+		},
+		{
+			name:         "istio-init after gke-gcsfuse-sidecar without Istio exclusions and EnableGrpcByDefault=true appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			pod:          istioAfterSidecarPod,
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "istio-init after gke-gcsfuse-sidecar without Istio exclusions and EnableGrpcByDefault=false appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: false},
+			pod:          istioAfterSidecarPod,
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+		{
+			name:         "explicit enable-grpc-by-default=true in mountOptions is preserved when istio-init runs after gke-gcsfuse-sidecar without Istio exclusions",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			pod:          istioAfterSidecarPod,
+			node:         newNode("n2-standard-8", "v1.37.1-gke.1552000"),
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro", "enable-grpc-by-default=true"},
+			want:         []string{"ro", "enable-grpc-by-default=true"},
+		},
+		{
+			name:         "istio-init after gke-gcsfuse-sidecar with IPv4 DirectPath exclusions on IPv4-only node appends enable-grpc-by-default=true",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			pod:          istioIPv4ExclusionsPod,
+			node:         ipv4OnlyNode,
+			mounterImage: supportedImage,
+			want:         []string{"enable-grpc-by-default=true"},
+		},
+		{
+			name:         "istio-init after gke-gcsfuse-sidecar with only IPv4 DirectPath exclusions on dual-stack node appends enable-grpc-by-default=false",
+			features:     &GCSDriverFeatureOptions{EnableGrpcByDefault: true},
+			pod:          istioIPv4ExclusionsPod,
+			node:         dualStackNode,
+			mounterImage: supportedImage,
+			mountOptions: []string{"ro"},
+			want:         []string{"enable-grpc-by-default=false", "ro"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ns := &nodeServer{
+				driver: &GCSDriver{config: &GCSDriverConfig{FeatureOptions: tc.features}},
+			}
+
+			// Cases that do not set a Pod run with a Pod that has no init containers.
+			pod := tc.pod
+			if pod == nil {
+				pod = &corev1.Pod{}
+			}
+			got := ns.appendGrpcByDefaultOptions(pod, tc.node, tc.mounterImage, tc.mountOptions)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("appendGrpcByDefaultOptions() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsGKENodePoolVersionSupportedForTPUv6e(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		kubeletVersion string
+		want           bool
+	}{
+		// 1.37 boundary cases (>= 1.37.1-gke.1552000)
+		{name: "1.37 exact minimum with v prefix", kubeletVersion: "v1.37.1-gke.1552000", want: true},
+		{name: "1.37 exact minimum without v prefix", kubeletVersion: "1.37.1-gke.1552000", want: true},
+		{name: "1.37 above minimum build", kubeletVersion: "v1.37.1-gke.1552001", want: true},
+		{name: "1.37 above minimum patch", kubeletVersion: "v1.37.2-gke.100", want: true},
+		{name: "1.37 below minimum build by 1", kubeletVersion: "v1.37.1-gke.1551999", want: false},
+		{name: "1.37 below minimum build numeric order", kubeletVersion: "v1.37.1-gke.200000", want: false},
+		{name: "1.37 below minimum patch", kubeletVersion: "v1.37.0-gke.9999999", want: false},
+
+		// 1.36 boundary cases (>= 1.36.0-gke.4681000)
+		{name: "1.36 exact minimum with v prefix", kubeletVersion: "v1.36.0-gke.4681000", want: true},
+		{name: "1.36 exact minimum without v prefix", kubeletVersion: "1.36.0-gke.4681000", want: true},
+		{name: "1.36 above minimum build", kubeletVersion: "v1.36.0-gke.4681001", want: true},
+		{name: "1.36 above minimum patch", kubeletVersion: "v1.36.1-gke.100", want: true},
+		{name: "1.36 below minimum build by 1", kubeletVersion: "v1.36.0-gke.4680999", want: false},
+		{name: "1.36 below minimum build numeric order", kubeletVersion: "v1.36.0-gke.500000", want: false},
+
+		// 1.35 boundary cases (>= 1.35.6-gke.1258000)
+		{name: "1.35 exact minimum with v prefix", kubeletVersion: "v1.35.6-gke.1258000", want: true},
+		{name: "1.35 exact minimum without v prefix", kubeletVersion: "1.35.6-gke.1258000", want: true},
+		{name: "1.35 above minimum build", kubeletVersion: "v1.35.6-gke.1258001", want: true},
+		{name: "1.35 above minimum patch", kubeletVersion: "v1.35.7-gke.100", want: true},
+		{name: "1.35 below minimum build by 1", kubeletVersion: "v1.35.6-gke.1257999", want: false},
+		{name: "1.35 below minimum patch", kubeletVersion: "v1.35.5-gke.9999999", want: false},
+
+		// 1.34 boundary cases (>= 1.34.9-gke.1287000)
+		{name: "1.34 exact minimum with v prefix", kubeletVersion: "v1.34.9-gke.1287000", want: true},
+		{name: "1.34 exact minimum without v prefix", kubeletVersion: "1.34.9-gke.1287000", want: true},
+		{name: "1.34 above minimum build", kubeletVersion: "v1.34.9-gke.1287001", want: true},
+		{name: "1.34 above minimum patch", kubeletVersion: "v1.34.10-gke.100", want: true},
+		{name: "1.34 below minimum build by 1", kubeletVersion: "v1.34.9-gke.1286999", want: false},
+		{name: "1.34 below minimum patch", kubeletVersion: "v1.34.8-gke.9999999", want: false},
+
+		// >= 1.38 cases
+		{name: "1.38 initial GKE build", kubeletVersion: "v1.38.0-gke.0", want: true},
+		{name: "1.38 GKE build without v prefix", kubeletVersion: "1.38.0-gke.100", want: true},
+		{name: "1.39 GKE build", kubeletVersion: "v1.39.2-gke.500", want: true},
+
+		// Non-GKE plain releases, RC tags, and alpha/beta pre-releases (rejected)
+		{name: "non-GKE plain release v1.34.9 is rejected", kubeletVersion: "v1.34.9", want: false},
+		{name: "non-GKE plain release v1.35.6 is rejected", kubeletVersion: "v1.35.6", want: false},
+		{name: "non-GKE plain release v1.36.0 is rejected", kubeletVersion: "v1.36.0", want: false},
+		{name: "non-GKE plain release v1.37.1 is rejected", kubeletVersion: "v1.37.1", want: false},
+		{name: "non-GKE plain release v1.38.0 is rejected", kubeletVersion: "v1.38.0", want: false},
+		{name: "non-GKE RC tag v1.36.0-rc.1 is rejected", kubeletVersion: "v1.36.0-rc.1", want: false},
+		{name: "non-GKE RC tag v1.38.0-rc.1 is rejected", kubeletVersion: "v1.38.0-rc.1", want: false},
+		{name: "non-GKE alpha tag v1.38.0-alpha.0 is rejected", kubeletVersion: "v1.38.0-alpha.0", want: false},
+		{name: "non-GKE beta tag v1.37.2-beta.1 is rejected", kubeletVersion: "v1.37.2-beta.1", want: false},
+		{name: "missing gke dot separator v1.38.0-gke is rejected", kubeletVersion: "v1.38.0-gke", want: false},
+
+		// < 1.34, whitespace, and invalid cases
+		{name: "1.33 GKE build is unsupported", kubeletVersion: "v1.33.9-gke.9999999", want: false},
+		{name: "whitespace-padded supported version is trimmed and supported", kubeletVersion: "  v1.37.1-gke.1552000\n", want: true},
+		{name: "empty version is unsupported", kubeletVersion: "", want: false},
+		{name: "whitespace-only version is unsupported", kubeletVersion: "   ", want: false},
+		{name: "malformed version is unsupported", kubeletVersion: "not-a-semver", want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isGKENodePoolVersionSupportedForTPUv6e(tc.kubeletVersion); got != tc.want {
+				t.Errorf("isGKENodePoolVersionSupportedForTPUv6e(%q) = %v, want %v", tc.kubeletVersion, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodePublishVolumeProfilesV2(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		volumeID           string
+		scMountOptions     []string
+		volumeContext      map[string]string
+		failOnGetPV        bool
+		zonalBucket        bool
+		skipCreateBucket   bool
+		cachedLocationType string
+		wantLSSD           bool
+		wantNoProfile      bool
+		wantPrefix         string
+		wantWithoutAuth    bool
+	}{
+		{name: "regional bucket on GPU node with local SSD - should mount with lssd file cache options", wantLSSD: true},
+		{name: "zonal bucket on GPU node with local SSD - should mount with file cache size 0", zonalBucket: true},
+		{name: "dynamic mount on GPU node with local SSD - should mount with file cache size 0", volumeID: "_"},
+		{name: "bucket location lookup fails - should mount with file cache size 0", skipCreateBucket: true},
+		{name: "cached regional location type in volume state - should reuse without bucket lookup", skipCreateBucket: true, cachedLocationType: "region", wantLSSD: true},
+		{
+			name:            "SC mountOptions with only-dir and anonymous-access - should pass prefix and disable auth",
+			scMountOptions:  []string{"only-dir=team-a/sub", "anonymous-access"},
+			wantLSSD:        true,
+			wantPrefix:      "team-a/sub/",
+			wantWithoutAuth: true,
+		},
+		{
+			name:          "storageClassName in VolumeContext without GetPV - should mount with lssd file cache options",
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "gcsfusecsi-training"},
+			failOnGetPV:   true,
+			wantLSSD:      true,
+		},
+		{
+			name: "ephemeral volume with storageClassName in VolumeContext - should skip profiles without GetPV",
+			volumeContext: map[string]string{
+				VolumeContextKeyEphemeral:                      util.TrueStr,
+				VolumeContextKeyBucketName:                     testVolumeID,
+				webhook.GcsfuseStorageClassNameVolumeAttribute: "gcsfusecsi-training",
+			},
+			failOnGetPV:   true,
+			wantNoProfile: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testTargetPath, cleanup := setupTestTargetPath(t)
+			defer cleanup()
+
+			volumeID := tc.volumeID
+			if volumeID == "" {
+				volumeID = testVolumeID
+			}
+
+			fakeClient := clientset.NewFakeClientset()
+			fakeClient.CreateNode(clientset.FakeNodeConfig{
+				Annotations: map[string]string{clientset.GkeAppliedNodeLabelsAnnotationKey: "cloud.google.com/gke-ephemeral-storage-local-ssd=true"},
+				Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("100Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("100Mi"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+				}},
+			})
+			fakeClient.CreatePod(clientset.FakePodConfig{Name: "test-pod", Namespace: "test-ns"})
+			fakeClient.CreatePV(clientset.FakePVConfig{Name: "node-publish", SCName: "gcsfusecsi-training"})
+			fakeClient.CreateSC(clientset.FakeSCConfig{
+				Name: "gcsfusecsi-training", Labels: map[string]string{"gke-gcsfuse/profile": util.TrueStr},
+				Parameters:   map[string]string{VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr, "fuseFileCacheMediumPriority": "gpu:lssd"},
+				MountOptions: tc.scMountOptions,
+			})
+
+			fakeMounter := mount.NewFakeMounter([]mount.MountPoint{})
+			driver := initTestDriverWithCustomNodeServer(t, fakeMounter, fakeClient, false)
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled = true
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 = true
+
+			if !tc.skipCreateBucket {
+				s, _ := driver.config.StorageServiceManager.SetupService(context.TODO(), nil, "")
+				if _, err := s.CreateBucket(context.Background(), &storage.ServiceBucket{Name: volumeID, EnableZB: tc.zonalBucket}); err != nil {
+					t.Fatalf("failed to create the fake bucket: %v", err)
+				}
+			}
+
+			recMgr := &recordingStorageServiceManager{ServiceManager: driver.config.StorageServiceManager}
+			driver.config.StorageServiceManager = recMgr
+
+			vc := map[string]string{VolumeContextKeyPodName: "test-pod", VolumeContextKeyPodNamespace: "test-ns"}
+			for k, v := range tc.volumeContext {
+				vc[k] = v
+			}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId: volumeID, TargetPath: testTargetPath, VolumeCapability: testVolumeCapability,
+				VolumeContext: vc,
+			}
+			ns := newNodeServer(driver, fakeMounter).(*nodeServer)
+			if tc.failOnGetPV {
+				fakeClient.GetPVErr = errors.New("unexpected GetPV call")
+			}
+			if tc.cachedLocationType != "" {
+				ns.volumeStateStore.Store(testTargetPath, &util.VolumeState{BucketAccessCheckPassed: true, BucketLocationType: tc.cachedLocationType})
+			}
+			if _, err := ns.NodePublishVolume(context.Background(), req); err != nil {
+				t.Fatalf("NodePublishVolume() error = %v", err)
+			}
+
+			if tc.wantPrefix != "" && (recMgr.gotBucket == nil || recMgr.gotBucket.Prefix != tc.wantPrefix) {
+				t.Errorf("bucket prefix = %+v, want %q", recMgr.gotBucket, tc.wantPrefix)
+			}
+			if recMgr.gotWithoutAuth != tc.wantWithoutAuth {
+				t.Errorf("withoutAuth = %v, want %v", recMgr.gotWithoutAuth, tc.wantWithoutAuth)
+			}
+			if tc.wantWithoutAuth && recMgr.gotTS != nil {
+				t.Errorf("tokenSource = %v, want nil for anonymous-access", recMgr.gotTS)
+			}
+
+			expectedOpts := []string{"metadata-cache:stat-cache-max-size-mb:70", "file-cache:max-size-mb:0"}
+			unexpectedOpts := []string{"file-cache-medium=" + util.MediumLSSD}
+			if tc.wantNoProfile {
+				expectedOpts = nil
+				unexpectedOpts = []string{"metadata-cache:stat-cache-max-size-mb:70", "file-cache:max-size-mb:0", "file-cache:max-size-mb:85", "file-cache-medium=" + util.MediumLSSD}
+			} else if tc.wantLSSD {
+				expectedOpts = []string{"metadata-cache:stat-cache-max-size-mb:70", "file-cache:max-size-mb:85", "file-cache-medium=" + util.MediumLSSD}
+				unexpectedOpts = nil
+			}
+			validateMountPoint(t, fakeMounter, &mount.MountPoint{Device: volumeID, Path: testTargetPath, Type: FuseMountType, Opts: expectedOpts}, unexpectedOpts)
+		})
+	}
+}
+
+type emptyIdentityPoolTokenManager struct {
+	auth.TokenManager
+}
+
+func (emptyIdentityPoolTokenManager) GetIdentityPool() string { return "" }
+
+type emptyIdentityProviderTokenManager struct {
+	auth.TokenManager
+}
+
+func (emptyIdentityProviderTokenManager) GetIdentityProvider() string { return "" }
+
+type recordingTokenManager struct {
+	auth.TokenManager
+	gotAudience string
+}
+
+func (tm *recordingTokenManager) GetTokenSourceFromK8sServiceAccount(saNamespace, saName, saToken, audience string, fetchFromFile bool) oauth2.TokenSource {
+	tm.gotAudience = audience
+	return tm.TokenManager.GetTokenSourceFromK8sServiceAccount(saNamespace, saName, saToken, audience, fetchFromFile)
+}
+
+func TestBucketLocationTokenSource(t *testing.T) {
+	t.Parallel()
+
+	hnwKSAPod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			HostNetwork: true,
+			Volumes:     []corev1.Volume{{Name: webhook.SidecarContainerSATokenVolumeName}},
+			InitContainers: []corev1.Container{{
+				Name:  webhook.GcsFuseSidecarName,
+				Image: "gcr.io/gke-release/gcs-fuse-csi-driver-sidecar-mounter:v1.18.0-gke.0",
+			}},
+		},
+	}
+	customGKEIDP := "https://container.googleapis.com/v1/projects/my-proj/locations/us-central1/clusters/my-cluster"
+	cases := []struct {
+		name         string
+		tokenManager auth.TokenManager
+		pod          *corev1.Pod
+		args         *requestArgs
+		wantNil      bool
+		wantAudience string
+	}{
+		{name: "normal WI pod - should return KSA token source", tokenManager: auth.NewFakeTokenManager(), pod: &corev1.Pod{}, args: &requestArgs{}},
+		{name: "normal WI pod with custom identityProvider - should ignore custom identityProvider", tokenManager: auth.NewFakeTokenManager(), pod: &corev1.Pod{}, args: &requestArgs{userSpecifiedIdentityProvider: "custom-idp"}},
+		{name: "hostNetwork pod without KSA opt-in - should use default credentials", tokenManager: auth.NewFakeTokenManager(), pod: &corev1.Pod{Spec: corev1.PodSpec{HostNetwork: true}}, args: &requestArgs{}, wantNil: true},
+		{name: "hostNetwork pod with KSA opt-in and default identityProvider - should pass empty audience", tokenManager: auth.NewFakeTokenManager(), pod: hnwKSAPod, args: &requestArgs{optInHostnetworkKSA: true}},
+		{name: "hostNetwork pod with KSA opt-in and non-GKE identityProvider - should pass custom audience", tokenManager: auth.NewFakeTokenManager(), pod: hnwKSAPod, args: &requestArgs{optInHostnetworkKSA: true, userSpecifiedIdentityProvider: "custom-idp"}, wantAudience: "custom-idp"},
+		{name: "hostNetwork pod with KSA opt-in and GKE identityProvider - should pass identitynamespace audience", tokenManager: auth.NewFakeTokenManager(), pod: hnwKSAPod, args: &requestArgs{optInHostnetworkKSA: true, userSpecifiedIdentityProvider: customGKEIDP}, wantAudience: "identitynamespace:fake.identity.pool:" + customGKEIDP},
+		{name: "non-WI cluster with empty identity pool - should use default credentials", tokenManager: emptyIdentityPoolTokenManager{auth.NewFakeTokenManager()}, pod: &corev1.Pod{}, args: &requestArgs{}, wantNil: true},
+		{name: "non-WI cluster with empty identity provider - should use default credentials", tokenManager: emptyIdentityProviderTokenManager{auth.NewFakeTokenManager()}, pod: &corev1.Pod{}, args: &requestArgs{}, wantNil: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingTokenManager{TokenManager: tc.tokenManager}
+			ns := &nodeServer{driver: &GCSDriver{config: &GCSDriverConfig{TokenManager: rec}}}
+			got := ns.bucketLocationTokenSource(tc.pod, map[string]string{}, tc.args)
+			if (got == nil) != tc.wantNil {
+				t.Errorf("bucketLocationTokenSource() nil = %v, wantNil %v", got == nil, tc.wantNil)
+			}
+			if rec.gotAudience != tc.wantAudience {
+				t.Errorf("bucketLocationTokenSource() audience = %q, want %q", rec.gotAudience, tc.wantAudience)
+			}
+		})
+	}
+}
+
+type recordingStorageServiceManager struct {
+	storage.ServiceManager
+	gotTS          oauth2.TokenSource
+	gotWithoutAuth bool
+	gotBucket      *storage.ServiceBucket
+	gotDeadline    bool
+}
+
+func (m *recordingStorageServiceManager) SetupStorageControlService(ctx context.Context, ts oauth2.TokenSource, customEndpoint string, withoutAuth bool) (storage.Service, error) {
+	m.gotTS = ts
+	m.gotWithoutAuth = withoutAuth
+	svc, err := m.ServiceManager.SetupStorageControlService(ctx, ts, customEndpoint, withoutAuth)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingStorageService{Service: svc, mgr: m}, nil
+}
+
+type recordingStorageService struct {
+	storage.Service
+	mgr *recordingStorageServiceManager
+}
+
+func (s *recordingStorageService) BucketLocationType(ctx context.Context, obj *storage.ServiceBucket) (string, error) {
+	s.mgr.gotBucket = obj
+	_, s.mgr.gotDeadline = ctx.Deadline()
+	return s.Service.BucketLocationType(ctx, obj)
+}
+
+func TestBucketLocationType(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name            string
+		mountOptions    []string
+		wantPrefix      string
+		wantWithoutAuth bool
+		wantNilTS       bool
+	}{
+		{
+			name:         "only-dir set - should pass prefix and use KSA token source",
+			mountOptions: []string{"only-dir=team-a"},
+			wantPrefix:   "team-a/",
+		},
+		{
+			name:            "anonymous-access and only-dir set - should disable auth and pass prefix",
+			mountOptions:    []string{"anonymous-access", "only-dir:/data/sub/"},
+			wantPrefix:      "data/sub/",
+			wantWithoutAuth: true,
+			wantNilTS:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseMgr := storage.NewFakeServiceManager()
+			svc, err := baseMgr.SetupService(context.Background(), nil, "")
+			if err != nil {
+				t.Fatalf("SetupService() error = %v", err)
+			}
+			if _, err := svc.CreateBucket(context.Background(), &storage.ServiceBucket{Name: "test-bucket"}); err != nil {
+				t.Fatalf("CreateBucket() error = %v", err)
+			}
+			recMgr := &recordingStorageServiceManager{ServiceManager: baseMgr}
+			ns := &nodeServer{
+				driver:                &GCSDriver{config: &GCSDriverConfig{TokenManager: auth.NewFakeTokenManager()}},
+				storageServiceManager: recMgr,
+			}
+			args := &requestArgs{bucketName: "test-bucket", fuseMountOptions: tc.mountOptions}
+			loc, err := ns.bucketLocationType(context.Background(), &corev1.Pod{}, map[string]string{}, args, tc.mountOptions, "")
+			if err != nil {
+				t.Fatalf("bucketLocationType() error = %v", err)
+			}
+			if loc != "region" {
+				t.Errorf("bucketLocationType() = %q, want %q", loc, "region")
+			}
+			if recMgr.gotWithoutAuth != tc.wantWithoutAuth {
+				t.Errorf("withoutAuth = %v, want %v", recMgr.gotWithoutAuth, tc.wantWithoutAuth)
+			}
+			if (recMgr.gotTS == nil) != tc.wantNilTS {
+				t.Errorf("tokenSource nil = %v, want %v", recMgr.gotTS == nil, tc.wantNilTS)
+			}
+			if recMgr.gotBucket == nil || recMgr.gotBucket.Prefix != tc.wantPrefix {
+				t.Errorf("bucket prefix = %+v, want %q", recMgr.gotBucket, tc.wantPrefix)
+			}
+			if !recMgr.gotDeadline {
+				t.Errorf("BucketLocationType() ctx missing deadline")
+			}
+		})
+	}
+}
+
+func TestNodePublishVolumeRateLimiterNotConsumedOnEarlyFailures(t *testing.T) {
+	t.Parallel()
+
+	fakeClient := clientset.NewFakeClientset()
+	testEnv := initTestNodeServerWithCustomClientset(t, fakeClient, false)
+	ns, ok := testEnv.ns.(*nodeServer)
+	if !ok {
+		t.Fatalf("expected *nodeServer, got %T", testEnv.ns)
+	}
+
+	const burst = 5
+	// Configure a burst of 5 with effectively zero refill during the test so any token
+	// leaked by early failures deterministically causes Round 3 to fail with codes.Aborted.
+	ns.limiter = rate.NewLimiter(rate.Every(time.Hour), burst)
+
+	baseDir := t.TempDir()
+	targetPaths := make([]string, burst+1)
+	for i := range targetPaths {
+		p := filepath.Join(baseDir, fmt.Sprintf("var/lib/kubelet/pods/test-pod-id/volumes/kubernetes.io~csi/vol-%d/mount", i))
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatalf("failed to create target path %q: %v", p, err)
+		}
+		targetPaths[i] = p
+	}
+
+	newReq := func(targetPath string) *csi.NodePublishVolumeRequest {
+		return &csi.NodePublishVolumeRequest{
+			VolumeId:         testVolumeID,
+			TargetPath:       targetPath,
+			VolumeCapability: testVolumeCapability,
+		}
+	}
+
+	// Rounds 1 & 2: 2 * burst GetPod NotFound failures must not consume any limiter tokens.
+	fakeClient.GetPodErr = apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "lagged-pod")
+	for round := range 2 {
+		for i := range burst {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			_, err := ns.NodePublishVolume(ctx, newReq(targetPaths[i]))
+			cancel()
+			if status.Code(err) != codes.NotFound {
+				t.Fatalf("round %d vol %d: got err %v (code %v), want NotFound", round, i, err, status.Code(err))
+			}
+		}
+	}
+
+	// Transient non-NotFound GetPodWithFallback errors must return codes.NotFound and consume 0 tokens.
+	fakeClient.GetPodErr = errors.New("simulated api server timeout")
+	ctxTransient, cancelTransient := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err := ns.NodePublishVolume(ctxTransient, newReq(targetPaths[0]))
+	cancelTransient()
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("transient GetPodWithFallback error: got err %v (code %v), want NotFound", err, status.Code(err))
+	}
+
+	// Early validation and duplicate target-path lock errors must also consume 0 tokens.
+	fakeClient.GetPodErr = nil
+	ctxInvalid, cancelInvalid := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxInvalid, &csi.NodePublishVolumeRequest{
+		VolumeId:   testVolumeID,
+		TargetPath: targetPaths[0],
+	})
+	cancelInvalid()
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing volume capability: got err %v, want InvalidArgument", err)
+	}
+
+	if !ns.volumeLocks.TryAcquire(targetPaths[0]) {
+		t.Fatalf("failed to pre-acquire volume lock for %q", targetPaths[0])
+	}
+	ctxLocked, cancelLocked := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxLocked, newReq(targetPaths[0]))
+	cancelLocked()
+	ns.volumeLocks.Release(targetPaths[0])
+	if status.Code(err) != codes.Aborted || strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("locked targetPath: got err %v, want Aborted volume lock error (not rate limit)", err)
+	}
+
+	// Round 3: All burst valid mounts must succeed immediately using the untouched burst tokens.
+	for i := range burst {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := ns.NodePublishVolume(ctx, newReq(targetPaths[i]))
+		cancel()
+		if err != nil {
+			t.Fatalf("round 3 vol %d: unexpected error %v", i, err)
+		}
+	}
+
+	// A (burst+1)th valid mount must still be throttled by the rate limiter.
+	ctxExtra, cancelExtra := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = ns.NodePublishVolume(ctxExtra, newReq(targetPaths[burst]))
+	cancelExtra()
+	if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("extra valid mount: got err %v, want Aborted due to rate limit", err)
+	}
+}
+
+type recordingProfileMounter struct {
+	*mount.FakeMounter
+	mountCalls, profileMountCalls int
+	gotProfile                    *profiles.ProfileConfig
+}
+
+func (m *recordingProfileMounter) Mount(source, target, fstype string, options []string) error {
+	m.mountCalls++
+	return m.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func (m *recordingProfileMounter) MountWithProfile(source, target, fstype string, options []string, profile *profiles.ProfileConfig) error {
+	m.profileMountCalls++
+	m.gotProfile = profile
+	return m.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func TestNodePublishVolumeProfilesV2CacheSplit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		enableProfilesV2  bool
+		profileSC         bool
+		zonalBucket       bool
+		mountOptions      string
+		wantProfileMount  bool
+		wantLSSDEnabled   bool
+		wantOverrideBytes int64
+	}{
+		{name: "V2 GPU LSSD regional bucket - should call MountWithProfile", enableProfilesV2: true, profileSC: true, wantProfileMount: true, wantLSSDEnabled: true},
+		{name: "V2 GPU LSSD zonal bucket - should call Mount", enableProfilesV2: true, profileSC: true, zonalBucket: true},
+		{name: "V2 GPU LSSD with zero file-cache override - should call Mount", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:0"},
+		{name: "V2 GPU LSSD with finite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:50", wantProfileMount: true, wantOverrideBytes: 50 * 1024 * 1024},
+		{name: "V2 GPU LSSD with infinite file-cache override - should call MountWithProfile", enableProfilesV2: true, profileSC: true, mountOptions: "file-cache:max-size-mb:-1", wantProfileMount: true, wantOverrideBytes: -1},
+		{name: "V1 GPU LSSD - should call Mount without splitting", enableProfilesV2: false, profileSC: true},
+		{name: "V2 non-profile PV - should call Mount", enableProfilesV2: true, profileSC: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testTargetPath, cleanup := setupTestTargetPath(t)
+			defer cleanup()
+
+			fakeClient := clientset.NewFakeClientset()
+			fakeClient.CreateNode(clientset.FakeNodeConfig{
+				Annotations: map[string]string{clientset.GkeAppliedNodeLabelsAnnotationKey: "cloud.google.com/gke-ephemeral-storage-local-ssd=true"},
+				Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("100Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("200Mi"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+				}},
+			})
+			fakeClient.CreatePod(clientset.FakePodConfig{Name: "test-pod", Namespace: "test-ns"})
+			scName := "standard-gcsfuse"
+			if tc.profileSC {
+				scName = "gcsfusecsi-training"
+				fakeClient.CreateSC(clientset.FakeSCConfig{
+					Name: scName, Labels: map[string]string{"gke-gcsfuse/profile": util.TrueStr},
+					Parameters: map[string]string{VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr, "fuseFileCacheMediumPriority": "gpu:lssd"},
+				})
+			} else {
+				fakeClient.CreateSC(clientset.FakeSCConfig{Name: scName})
+			}
+			fakeClient.CreatePV(clientset.FakePVConfig{
+				Name: "node-publish", SCName: scName,
+				Annotations: map[string]string{putil.AnnotationStatus: "completed", putil.AnnotationNumObjects: "10", putil.AnnotationTotalSize: "104857600"},
+			})
+
+			recMounter := &recordingProfileMounter{FakeMounter: mount.NewFakeMounter([]mount.MountPoint{})}
+			driver := initTestDriverWithCustomNodeServer(t, recMounter.FakeMounter, fakeClient, false)
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled = true
+			driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 = tc.enableProfilesV2
+
+			s, _ := driver.config.StorageServiceManager.SetupService(context.Background(), nil, "")
+			if _, err := s.CreateBucket(context.Background(), &storage.ServiceBucket{Name: testVolumeID, EnableZB: tc.zonalBucket}); err != nil {
+				t.Fatalf("CreateBucket() error = %v", err)
+			}
+
+			vc := map[string]string{VolumeContextKeyPodName: "test-pod", VolumeContextKeyPodNamespace: "test-ns"}
+			if !tc.profileSC {
+				vc[VolumeContextKeySkipCSIBucketAccessCheck] = util.TrueStr
+			}
+			if tc.mountOptions != "" {
+				vc[VolumeContextKeyMountOptions] = tc.mountOptions
+			}
+
+			ns := newNodeServer(driver, recMounter).(*nodeServer)
+			if _, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId: testVolumeID, TargetPath: testTargetPath, VolumeCapability: testVolumeCapability, VolumeContext: vc,
+			}); err != nil {
+				t.Fatalf("NodePublishVolume() error = %v", err)
+			}
+
+			wantProfileCalls, wantMountCalls := 0, 1
+			if tc.wantProfileMount {
+				wantProfileCalls, wantMountCalls = 1, 0
+			}
+			if recMounter.profileMountCalls != wantProfileCalls || recMounter.mountCalls != wantMountCalls {
+				t.Errorf("expected profileMountCalls=%d, mountCalls=%d, got profileMountCalls=%d, mountCalls=%d", wantProfileCalls, wantMountCalls, recMounter.profileMountCalls, recMounter.mountCalls)
+			}
+			if tc.wantProfileMount {
+				if got := recMounter.gotProfile.LSSDFileCacheEnabled(); got != tc.wantLSSDEnabled {
+					t.Errorf("gotProfile.LSSDFileCacheEnabled() = %v, want %v", got, tc.wantLSSDEnabled)
+				}
+				if got := recMounter.gotProfile.LSSDFileCacheOverrideBytes(); got != tc.wantOverrideBytes {
+					t.Errorf("gotProfile.LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+				}
+			}
+		})
 	}
 }

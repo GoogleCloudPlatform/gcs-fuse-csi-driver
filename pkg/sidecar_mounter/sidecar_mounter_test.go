@@ -18,14 +18,19 @@ package sidecarmounter
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -118,6 +123,10 @@ func TestWaitForGcsfuseExit(t *testing.T) {
 				TempDir:    t.TempDir(),
 			}
 			mc.EnsureErrWriter()
+			readyFile := filepath.Join(mc.TempDir, util.ReadyFileName)
+			if err := os.WriteFile(readyFile, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
 
 			cmd := exec.Command(tc.cmd, tc.args...)
 			if err := cmd.Start(); err != nil {
@@ -127,7 +136,10 @@ func TestWaitForGcsfuseExit(t *testing.T) {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
 
-			waitForGcsfuseExit(cmd, mc)
+			waitForGcsfuseExit(cmd, mc, nil)
+			if _, err := os.Stat(readyFile); !os.IsNotExist(err) {
+				t.Errorf("expected the ready file to be removed after gcsfuse exits, but it still exists (stat error: %v)", err)
+			}
 		})
 	}
 }
@@ -430,5 +442,120 @@ func TestMountToNode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMountDoesNotDoubleCloseFileDescriptor(t *testing.T) {
+	// Intentionally sequential (no t.Parallel) so the listener created after Mount
+	// reliably reuses the lowest free FD freed by Mount without interference from
+	// concurrent tests.
+	tempDir, err := os.MkdirTemp("/tmp", "fdtest-")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+
+	var pipeFDs [2]int
+	if err := syscall.Pipe(pipeFDs[:]); err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
+	defer syscall.Close(pipeFDs[1])
+
+	mc := &MountConfig{
+		BucketName:      "test-bucket",
+		VolumeName:      "test-volume",
+		TempDir:         tempDir,
+		BufferDir:       filepath.Join(tempDir, "buffer"),
+		CacheDir:        filepath.Join(tempDir, "cache"),
+		ErrWriter:       NewErrorWriter(filepath.Join(tempDir, util.ErrorFileName)),
+		FileDescriptor:  pipeFDs[0],
+		GcsFuseNumaNode: -1,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mounter := New("true")
+	if err := mounter.Mount(ctx, mc); err != nil {
+		syscall.Close(pipeFDs[0])
+		t.Fatalf("Mount failed: %v", err)
+	}
+	mounter.WaitGroup.Wait()
+
+	if _, fcntlErr := unix.FcntlInt(uintptr(pipeFDs[0]), unix.F_GETFD, 0); !errors.Is(fcntlErr, syscall.EBADF) {
+		t.Fatalf("expected FD %d to be closed after Mount, got err=%v", pipeFDs[0], fcntlErr)
+	}
+
+	socketPath := filepath.Join(tempDir, "probe.sock")
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("failed to listen on unix socket: %v", err)
+	}
+	defer ln.Close()
+
+	// Cancel ctx and wait for Mount's context-watcher goroutine (which sleeps 5s
+	// and retains cmd -> ExtraFiles[0] -> fuseFile) to exit so fuseFile becomes
+	// unreachable and eligible for GC.
+	cancel()
+	time.Sleep(5200 * time.Millisecond)
+
+	// Force GC and yield repeatedly so Go's background finalizer goroutine
+	// actually executes any armed *os.File finalizer before we dial.
+	for range 5 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	accepted := make(chan struct{})
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			_ = conn.Close()
+			close(accepted)
+		}
+	}()
+
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial after GC failed (FD likely double-closed by orphaned finalizer): %v", err)
+	}
+	_ = conn.Close()
+
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for listener to accept connection after GC")
+	}
+}
+
+func TestMountClosesFileDescriptorOnStartFailure(t *testing.T) {
+	tempDir := t.TempDir()
+
+	var pipeFDs [2]int
+	if err := syscall.Pipe(pipeFDs[:]); err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
+	defer syscall.Close(pipeFDs[1])
+
+	mc := &MountConfig{
+		BucketName:      "test-bucket",
+		VolumeName:      "test-volume",
+		TempDir:         tempDir,
+		BufferDir:       filepath.Join(tempDir, "buffer"),
+		CacheDir:        filepath.Join(tempDir, "cache"),
+		ErrWriter:       NewErrorWriter(filepath.Join(tempDir, util.ErrorFileName)),
+		FileDescriptor:  pipeFDs[0],
+		GcsFuseNumaNode: -1,
+	}
+
+	mounter := New("/nonexistent/binary/path")
+	if err := mounter.Mount(context.Background(), mc); err != nil {
+		syscall.Close(pipeFDs[0])
+		t.Fatalf("Mount failed: %v", err)
+	}
+	mounter.WaitGroup.Wait()
+
+	if _, fcntlErr := unix.FcntlInt(uintptr(pipeFDs[0]), unix.F_GETFD, 0); !errors.Is(fcntlErr, syscall.EBADF) {
+		t.Fatalf("expected FD %d to be closed after failed cmd.Start(), got err=%v", pipeFDs[0], fcntlErr)
 	}
 }

@@ -201,6 +201,7 @@ type ScannerConfig struct {
 	ClusterLocation                  string
 	ProjectNumber                    string
 	HTTPEndpoint                     string
+	EnableProfilesV2                 bool
 }
 
 // bucketInfo holds the results of a bucket scan.
@@ -218,9 +219,10 @@ type bucketInfo struct {
 
 // syncInfo holds information relevant to the PV resync.
 type syncInfo struct {
-	lastSuccessfulScan time.Time
-	nextScan           time.Time
-	lastEvent          *EventInfo
+	lastSuccessfulScan         time.Time
+	nextScan                   time.Time
+	lastEvent                  *EventInfo
+	deprecatedScanParamsWarned bool
 }
 
 // EventInfo holds information relevant to a PV event.
@@ -413,17 +415,20 @@ func (s *Scanner) run(ctx context.Context) {
 		}
 	}()
 
-	metricClient, err := monitoring.NewMetricClient(ctx, option.WithTokenSource(tokenSource))
-	if err != nil {
-		klog.Errorf("Failed to create metric client: %v", err)
-		return
-	}
-	s.metricClient = metricClient
-	defer func() {
-		if err := metricClient.Close(); err != nil {
-			klog.Errorf("Failed to close metric client: %v", err)
+	// V2 does not scan buckets, so skip creating the metric client.
+	if !s.config.EnableProfilesV2 {
+		metricClient, err := monitoring.NewMetricClient(ctx, option.WithTokenSource(tokenSource))
+		if err != nil {
+			klog.Errorf("Failed to create metric client: %v", err)
+			return
 		}
-	}()
+		s.metricClient = metricClient
+		defer func() {
+			if err := metricClient.Close(); err != nil {
+				klog.Errorf("Failed to close metric client: %v", err)
+			}
+		}()
+	}
 
 	computeService, err := compute.NewService(ctx, option.WithScopes(compute.ComputeReadonlyScope), option.WithTokenSource(tokenSource))
 	if err != nil {
@@ -449,8 +454,11 @@ func (s *Scanner) run(ctx context.Context) {
 	klog.Info("Starting worker")
 	go wait.Until(func() { s.runWorker(ctx) }, time.Second, ctx.Done())
 
-	klog.Infof("Starting periodic enqueuer for tracked PVs with interval %s", trackedPVsPeriodicInterval)
-	go s.runPeriodicEnqueuer(ctx, trackedPVsPeriodicInterval)
+	// V2 never rescans PVs periodically.
+	if !s.config.EnableProfilesV2 {
+		klog.Infof("Starting periodic enqueuer for tracked PVs with interval %s", trackedPVsPeriodicInterval)
+		go s.runPeriodicEnqueuer(ctx, trackedPVsPeriodicInterval)
+	}
 
 	klog.Info("Scanner started")
 	<-stopCh
@@ -626,6 +634,8 @@ func (s *Scanner) processNextWorkItem(ctx context.Context) bool {
 // The function returns the error `errRequeueNeeded` if the Pod should be requeued
 // but the error doesn't need to be logged, for example: If the PVC is unbound
 // or the volumes are not scanned yet.
+// When EnableProfilesV2 is true, syncPod skips PVC/PV lookups and removes any
+// legacy scheduling gate immediately.
 func (s *Scanner) syncPod(ctx context.Context, key string) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
@@ -644,6 +654,14 @@ func (s *Scanner) syncPod(ctx context.Context, key string) error {
 	}
 
 	klog.Infof("Syncing Pod: %q/%q", pod.Namespace, pod.Name)
+
+	// V2 does not wait for bucket scans, so remove any legacy scheduling gate right away without PVC/PV lookups.
+	if s.config.EnableProfilesV2 {
+		if err := s.removeSchedulingGate(ctx, pod); err != nil {
+			return status.Errorf(codes.Internal, "failed to remove scheduling gate from Pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		}
+		return nil
+	}
 
 	unscannedPVs := []string{}
 	var needsRequeue bool
@@ -766,7 +784,7 @@ func (s *Scanner) removeSchedulingGate(ctx context.Context, pod *v1.Pod) error {
 }
 
 func (s *Scanner) getDurationAttribute(pv *v1.PersistentVolume, sc *storagev1.StorageClass, attributeKey, defaultVal string) (time.Duration, error) {
-	durationStr := profilesutil.AttributeWithSCFallback(pv, sc, attributeKey, defaultVal)
+	durationStr := profilesutil.AttributeWithSCFallback(pvVolumeAttributes(pv), sc, attributeKey, defaultVal)
 	parsedDuration, err := time.ParseDuration(durationStr)
 	if err != nil {
 		return time.Duration(0), fmt.Errorf("invalid duration format for %q: %q, error: %w", attributeKey, durationStr, err)
@@ -790,6 +808,43 @@ func (s *Scanner) bypassScanForOverride(ctx context.Context, pv *v1.PersistentVo
 		return patchErr
 	}
 	return nil // Remove from queue since this is considered a complete and successful "scan" (bypass).
+}
+
+// warnDeprecatedScanParams emits a one-time Warning event on the PV when deprecated V1 scan parameters are set.
+func (s *Scanner) warnDeprecatedScanParams(pv *v1.PersistentVolume, sc *storagev1.StorageClass) {
+	if pv == nil {
+		return
+	}
+	var deprecated []string
+	for _, key := range []string{scanResyncPeriodKey, scanTimeoutKey} {
+		var inPV, inSC bool
+		if pv.Spec.CSI != nil {
+			_, inPV = pv.Spec.CSI.VolumeAttributes[key]
+		}
+		if sc != nil {
+			_, inSC = sc.Parameters[key]
+		}
+		if inPV || inSC {
+			deprecated = append(deprecated, key)
+		}
+	}
+	if len(deprecated) == 0 {
+		return
+	}
+
+	s.pvMutex.Lock()
+	info := s.trackedPVs[pv.Name]
+	alreadyWarned := info.deprecatedScanParamsWarned
+	info.deprecatedScanParamsWarned = true
+	s.trackedPVs[pv.Name] = info
+	s.pvMutex.Unlock()
+	if alreadyWarned {
+		return
+	}
+
+	params := strings.Join(deprecated, ", ")
+	klog.Warningf("PV %q: parameters [%s] are deprecated and will be ignored", pv.Name, params)
+	s.eventRecorder.Eventf(pv, v1.EventTypeWarning, reasonScanOperationWarning, "Parameters [%s] are deprecated and will be ignored", params)
 }
 
 // emitCachedEvent filters out duplicate events for the same PV to prevent
@@ -914,8 +969,39 @@ func (s *Scanner) syncPV(ctx context.Context, key string) error {
 		}
 	}
 
+	if s.config.EnableProfilesV2 {
+		s.warnDeprecatedScanParams(pv, sc)
+	}
+
 	// Check if the PV uses an Anywhere Cache enabled StorageClass.
 	anywhereCacheProvidedZones, shouldEnableAnywhereCache := anywhereCacheZonesVal(pv, sc)
+
+	if s.config.EnableProfilesV2 && shouldEnableAnywhereCache {
+		// V2 never scans, so nothing else adds the PV to trackedPVs, and emitCachedEvent drops events for PVs that are not in it.
+		s.pvMutex.Lock()
+		if _, ok := s.trackedPVs[pv.Name]; !ok {
+			s.trackedPVs[pv.Name] = syncInfo{}
+		}
+		s.pvMutex.Unlock()
+
+		// V2 skips bucketAttrs in checkPVRelevance, so fetch LocationType here to check if the bucket is zonal.
+		attrs, err := bucketAttrs(ctx, s.gcsClient, bucketI.name)
+		if err != nil || attrs == nil {
+			if err == nil {
+				err = fmt.Errorf("bucket attributes are nil for %q", bucketI.name)
+			}
+			if emitErr := s.emitCachedEvent(&EventInfo{
+				pv:        pv,
+				eventType: v1.EventTypeWarning,
+				reason:    reasonAnywhereCacheSyncError,
+				message:   fmt.Sprintf("Anywhere Cache sync failed for PV %q: %v", pv.Name, err),
+			}); emitErr != nil {
+				klog.Errorf("failed to emit event: %v", emitErr)
+			}
+			return err
+		}
+		bucketI.locationType = attrs.LocationType
+	}
 
 	// Skip Anywhere Cache sync if it's disabled, or if the bucket is zonal, as it's not supported.
 	if !shouldEnableAnywhereCache || isZonalBucket(bucketI.locationType) {
@@ -1188,7 +1274,7 @@ func (s *Scanner) syncAnywhereCache(ctx context.Context, pv *v1.PersistentVolume
 }
 
 func anywhereCacheZonesVal(pv *v1.PersistentVolume, sc *storagev1.StorageClass) ([]string, bool) {
-	zonesStr := profilesutil.AttributeWithSCFallback(pv, sc, anywhereCacheZonesKey, defaultAnywhereCacheZonesVal)
+	zonesStr := profilesutil.AttributeWithSCFallback(pvVolumeAttributes(pv), sc, anywhereCacheZonesKey, defaultAnywhereCacheZonesVal)
 	zonesStr = strings.ReplaceAll(zonesStr, " ", "")
 	if strings.ToLower(zonesStr) == "none" {
 		// Disable Anywhere Cache if the key is not found or explicitly disabled.
@@ -1205,7 +1291,7 @@ func anywhereCacheZonesVal(pv *v1.PersistentVolume, sc *storagev1.StorageClass) 
 
 // anywhereCacheTTLVal returns the value of 'anywhereCacheTTL', defaults to 1h for no value or error if invalid value is present.
 func anywhereCacheTTLVal(pv *v1.PersistentVolume, sc *storagev1.StorageClass) (*durationpb.Duration, error) {
-	ttl := profilesutil.AttributeWithSCFallback(pv, sc, anywhereCacheTTLKey, defaultAnywhereCacheTTLVal)
+	ttl := profilesutil.AttributeWithSCFallback(pvVolumeAttributes(pv), sc, anywhereCacheTTLKey, defaultAnywhereCacheTTLVal)
 	ttlAsDuration, err := time.ParseDuration(ttl)
 	if err != nil {
 		return nil, err
@@ -1216,7 +1302,7 @@ func anywhereCacheTTLVal(pv *v1.PersistentVolume, sc *storagev1.StorageClass) (*
 
 // anywhereCacheAdmissionPolicyVal returns the value of 'anywhereCacheAdmissionPolicy', defaulting to 'admit-on-first-miss' if no value is provided.
 func anywhereCacheAdmissionPolicyVal(pv *v1.PersistentVolume, sc *storagev1.StorageClass) (string, error) {
-	admissionPolicy := profilesutil.AttributeWithSCFallback(pv, sc, anywhereCacheAdmissionPolicyKey, defaultAnywhereCacheAdmissionPolicyVal)
+	admissionPolicy := profilesutil.AttributeWithSCFallback(pvVolumeAttributes(pv), sc, anywhereCacheAdmissionPolicyKey, defaultAnywhereCacheAdmissionPolicyVal)
 	switch admissionPolicy {
 	case anywhereCacheAPIAdmitOnFirstMiss, anywhereCacheAPIAdmitOnSecondMiss:
 		return admissionPolicy, nil
@@ -1255,7 +1341,7 @@ func defaultBucketAttrs(ctx context.Context, gcsClient *storage.Client, bucketNa
 //   - If `useBucketMetrics` is false:
 //   - Scans the ENTIRE bucket using the GCS Dataflux client library.
 func defaultScanBucket(s *Scanner, ctx context.Context, bucketI *bucketInfo, scanTimeout time.Duration, pv *v1.PersistentVolume, sc *storagev1.StorageClass) error {
-	useBucketMetricsStr := profilesutil.AttributeWithSCFallback(pv, sc, useBucketMetricsKey, defaultUseBucketMetricsVal)
+	useBucketMetricsStr := profilesutil.AttributeWithSCFallback(pvVolumeAttributes(pv), sc, useBucketMetricsKey, defaultUseBucketMetricsVal)
 	useBucketMetrics := false
 	var err error
 	useBucketMetrics, err = util.ParseBool(useBucketMetricsStr)
@@ -1315,6 +1401,9 @@ func defaultScanBucketWithMetrics(ctx context.Context, metricClient *monitoring.
 
 // fetchMetricValue retrieves the latest value for a given metric type from Cloud Monitoring.
 func fetchMetricValue(ctx context.Context, metricClient *monitoring.MetricClient, projectNumber string, bucketI *bucketInfo, metricType string) (int64, error) {
+	if metricClient == nil {
+		return 0, status.Error(codes.Internal, "metric client is nil")
+	}
 	filter := fmt.Sprintf(`metric.type="%s" AND resource.type="gcs_bucket" AND resource.labels.bucket_name="%s"`, metricType, bucketI.name)
 
 	now := time.Now()
@@ -1581,6 +1670,11 @@ func (s *Scanner) checkPVRelevance(ctx context.Context, pv *v1.PersistentVolume,
 		}
 	}
 
+	if s.config.EnableProfilesV2 {
+		// V2 does not scan buckets, so the PV needs no bucket metadata, override or rescan checks.
+		return &bucketInfo{name: bucketName, dir: dir}, false, nil
+	}
+
 	bucketAttrs, err := bucketAttrs(ctx, s.gcsClient, bucketName)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get bucket attributes for %q: %w", bucketName, err)
@@ -1758,6 +1852,10 @@ func (s *Scanner) DeletePV(obj any) {
 func (s *Scanner) enqueueTrackedPVs() {
 	s.pvMutex.RLock()
 	for pvName, info := range s.trackedPVs {
+		// Skip entries without a scheduled next scan (a zero time would otherwise re-sync on every tick).
+		if info.nextScan.IsZero() {
+			continue
+		}
 		klog.V(6).Infof("Periodic scan: PV %q, next scan: %v, now: %v", pvName, info.nextScan, time.Now())
 		if !info.nextScan.After(time.Now()) {
 			klog.V(4).Infof("Periodic scan: Enqueuing tracked PV %q", pvName)

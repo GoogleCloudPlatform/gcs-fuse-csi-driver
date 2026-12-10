@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,9 +30,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
 	sidecarmounter "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/sidecar_mounter"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
+	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 )
@@ -40,12 +43,30 @@ const (
 	socketName = "socket"
 )
 
+// Package-level syscall seams allowing unit tests to exercise createSocket
+// without CAP_CHOWN while keeping production calls bound directly to unix.*.
+var (
+	fchownFunc   = unix.Fchown
+	fchownatFunc = unix.Fchownat
+)
+
+// podProfileState tracks the LSSD profile volumes and overrides for a single Pod.
+// This only tracks volumes within the same Pod, not across other Pods on the node.
+type podProfileState struct {
+	lssdVolumes   map[string]struct{}
+	lssdOverrides map[string]int64
+	pending       int
+}
+
 // Mounter provides the Cloud Storage FUSE CSI implementation of mount.Interface
 // for the linux platform.
 type Mounter struct {
 	mount.MounterForceUnmounter
 	mux           sync.Mutex
 	fuseSocketDir string
+	// Separate lock for podProfiles so Accept() does not block behind slow mount syscalls holding mux.
+	profileMu   sync.Mutex
+	podProfiles map[string]*podProfileState
 }
 
 // New returns a mount.MounterForceUnmounter for the current system.
@@ -58,13 +79,27 @@ func New(mounterPath, fuseSocketDir string) (mount.Interface, error) {
 	}
 
 	return &Mounter{
-		m,
-		sync.Mutex{},
-		fuseSocketDir,
+		MounterForceUnmounter: m,
+		fuseSocketDir:         fuseSocketDir,
 	}, nil
 }
 
+// Mount mounts a GCS FUSE volume and passes the mount options to the sidecar mounter.
 func (m *Mounter) Mount(source string, target string, fstype string, options []string) error {
+	return m.mount(source, target, fstype, options, nil)
+}
+
+// MountWithProfile mounts a volume and records its LSSD cache usage for the Pod.
+// When the sidecar connects to the socket, LSSD volumes divide the remaining Pod LSSD budget.
+func (m *Mounter) MountWithProfile(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
+	// V1, non-LSSD, and 0-override volumes do not need Pod-level splitting.
+	if !profile.LSSDFileCacheEnabled() && profile.LSSDFileCacheOverrideBytes() == 0 {
+		return m.mount(source, target, fstype, options, nil)
+	}
+	return m.mount(source, target, fstype, options, profile)
+}
+
+func (m *Mounter) mount(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
@@ -73,15 +108,18 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		return err
 	}
 
-	// Prepare sidecar mounter MountConfig
-	mc := sidecarmounter.MountConfig{
-		BucketName: source,
-		Options:    sidecarMountOptions,
-	}
+	var msg []byte
+	if !profile.LSSDFileCacheEnabled() {
+		// Prepare sidecar mounter MountConfig
+		mc := sidecarmounter.MountConfig{
+			BucketName: source,
+			Options:    sidecarMountOptions,
+		}
 
-	msg, err := json.Marshal(mc)
-	if err != nil {
-		return fmt.Errorf("failed to marshal sidecar mounter MountConfig %v: %w", mc, err)
+		msg, err = json.Marshal(mc)
+		if err != nil {
+			return fmt.Errorf("failed to marshal sidecar mounter MountConfig %v: %w", mc, err)
+		}
 	}
 
 	podID, volumeName, _ := util.ParsePodIDVolumeFromTargetpath(target)
@@ -127,28 +165,10 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 		return err
 	}
 
-	// Clean up stale /error and /kernel-params.json file. We clean up the stale error file and the kernel-params.json file when the CSI driver is
-	// about to set up the mountpoint within NodePublishVolume call, and it is done just before the sidecar container and gcsfuse
-	// attempt to start up. Since gcsfuse cant start up without file descriptor, we ensure cleanup is done before we make the file descriptor available.
-	// We put this cleanup step here because:
-	// 1. We can keep visibility into sidecar failures through subsequent NodePublishVolume calls.
-	// 2. SLOs report sidecar failures.
-	// 3. File gets cleaned up before sidecar starts to prevent false positives. These are cases where we report NodePublishVolume (NPV)
-	//    failures (due to stale error file) in scenarios where sidecar takes a while to start up after first NPV suceeded.
-	// 4. We don't end up applying stale kernel parameter configurations to new mount points.
-	emptyDirBasePath, err := util.PrepareEmptyDir(target, false /* m.createSocket creates emptydir */)
-	if err != nil {
-		klog.Errorf("failed to get emptyDir path: %v", err)
-	}
-
-	err = util.CheckAndDeleteStaleFile(emptyDirBasePath, util.ErrorFileName)
-	if err != nil {
-		klog.Errorf("failed to check and delete stale %s file: %v", util.ErrorFileName, err)
-	}
-
-	err = util.CheckAndDeleteStaleFile(emptyDirBasePath, util.GCSFuseKernelParamsFileName)
-	if err != nil {
-		klog.Errorf("failed to check and delete stale %s file: %v", util.GCSFuseKernelParamsFileName, err)
+	// Record this volume before starting Accept. Kubelet waits for all volumes in the Pod to finish
+	// NodePublishVolume before starting the sidecar, so every volume is recorded before Accept returns.
+	if profile != nil {
+		m.addProfileVolume(podID, volumeName, profile.LSSDFileCacheEnabled(), profile.LSSDFileCacheOverrideBytes())
 	}
 
 	// Close the listener and fd after 1 hour timeout
@@ -163,7 +183,7 @@ func (m *Mounter) Mount(source string, target string, fstype string, options []s
 	}()
 
 	// Asynchronously waiting for the sidecar container to connect to the listener
-	go startAcceptConn(listener, logPrefix, msg, fd, cancel)
+	go m.startAcceptConn(listener, logPrefix, source, podID, sidecarMountOptions, profile, msg, fd, cancel)
 
 	return nil
 }
@@ -179,92 +199,99 @@ func (m *Mounter) Unmount(target string) error {
 func (m *Mounter) createSocket(target string, logPrefix string) (net.Listener, error) {
 	klog.V(4).Infof("%v passing the descriptor", logPrefix)
 
-	// Prepare the temp emptyDir path
-	emptyDirBasePath, err := util.PrepareEmptyDir(target, true)
+	// Open and pin ".volumes" and ".volumes/<vol>" beneath the trusted kubelet
+	// gke-gcsfuse-tmp emptyDir root using component-wise O_NOFOLLOW traversal.
+	// Holding these directory fds prevents TOCTOU symlink-swapping attacks for all
+	// subsequent unlink, bind, and chown operations.
+	volumesFd, volDirFd, emptyDirBasePath, err := util.OpenEmptyDirVolume(target, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare emptyDir path: %w", err)
 	}
+	defer unix.Close(volumesFd)
+	defer unix.Close(volDirFd)
 
-	// Create socket base path.
-	// To handle node restarts we need to:
-	// 1. Delete any stale socket
-	// 2. Create symlink (reasoning explained below)
-	// 3. Create socket
-
-	// Step 1: Attempt to remove a stale mount socket file before creating listener.
-	err = util.CheckAndDeleteStaleFile(emptyDirBasePath, socketName)
-	if err != nil {
-		klog.Errorf("failed to check and delete stale fd mount socket file: %v", err)
+	// Step 1: Attempt to remove a stale mount socket file directly on the pinned
+	// volume directory fd before binding the new listener.
+	if err := util.SafeUnlinkAt(volDirFd, socketName); err != nil {
+		return nil, fmt.Errorf("failed to check and delete stale fd mount socket file: %w", err)
 	}
 
-	// Step 2: Create the symlink.
-	// Need to create symbolic link of emptyDirBasePath to socketBasePath,
-	// because the socket absolute path is longer than 104 characters,
-	// which will cause "bind: invalid argument" errors.
+	// Step 2: Change ownership of ".volumes" and ".volumes/<vol>" directly on the
+	// pinned directory descriptors (no path traversal, no TOCTOU window).
+	if err := fchownFunc(volumesFd, webhook.NobodyUID, webhook.NobodyGID); err != nil {
+		return nil, fmt.Errorf("failed to change ownership on base of emptyDirBasePath: %w", err)
+	}
+	klog.V(4).Infof("Chown on basedir %s done", filepath.Dir(emptyDirBasePath))
+
+	if err := fchownFunc(volDirFd, webhook.NobodyUID, webhook.NobodyGID); err != nil {
+		return nil, fmt.Errorf("failed to change ownership on emptyDirBasePath: %w", err)
+	}
+	klog.V(4).Infof("Chown on emptyDirBasePath %s success", emptyDirBasePath)
+
+	// Step 3: Maintain the short symlink in fuseSocketDir for MetricsManager lookup
+	// (metrics scraping uses GetSocketBasePath to stay within the 104-byte Unix
+	// socket path limit). Binding the listener below uses /proc/self/fd/<volDirFd>
+	// directly and never dereferences socketBasePath.
 	podUID, volumeName, err := util.ParsePodIDVolumeFromTargetpath(target)
 	if err != nil {
 		klog.Warningf("Failed to parse pod ID and volume name from target path %q: %v.", target, err)
-	}
-	socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
-	if err := os.Symlink(emptyDirBasePath, socketBasePath); err != nil && !os.IsExist(err) {
-		return nil, fmt.Errorf("failed to create symbolic link to path %q: %w", socketBasePath, err)
+	} else if m.fuseSocketDir != "" {
+		socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
+		if err := os.Symlink(emptyDirBasePath, socketBasePath); err != nil && !os.IsExist(err) {
+			return nil, fmt.Errorf("failed to create symbolic link to path %q: %w", socketBasePath, err)
+		}
 	}
 
-	// Step 3: Create the socket.
+	// Step 4: Bind the Unix domain socket strictly inside the pinned volume directory
+	// via /proc/self/fd/<volDirFd>/socket. This path is ~26 bytes (well under the
+	// 108-byte sun_path limit) and resolves directly through the verified directory
+	// inode, making bind(2) immune to concurrent ".volumes" or "<vol>" symlink swaps.
 	klog.V(4).Infof("%v create a listener using the socket", logPrefix)
-	l, err := net.Listen("unix", filepath.Join(socketBasePath, socketName))
+	procSocketPath := fmt.Sprintf("/proc/self/fd/%d/%s", volDirFd, socketName)
+	l, err := net.Listen("unix", procSocketPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create a listener using the socket: %w", err)
 	}
-
-	// We also need to change the socket ownership in 3 steps.
-	// 1. Change ownership of base of emptyDirBasePath.
-	// 2. Change ownership of sockets directory.
-	// 3. Change ownership of the mount socket itself.
-
-	targetSocketPath := filepath.Join(emptyDirBasePath, socketName)
-	baseDir := filepath.Dir(emptyDirBasePath)
-	if err := util.CheckNotSymlink(baseDir); err != nil {
-		return nil, fmt.Errorf("failed to verify base directory before changing ownership: %w", err)
-	}
-	// First changing ownership of parent directory where socket resides.
-	// Full path: /var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes/
-	if err = os.Lchown(baseDir, webhook.NobodyUID, webhook.NobodyGID); err != nil {
-		return nil, fmt.Errorf("failed to change ownership on base of emptyDirBasePath: %w", err)
-	}
-	klog.V(4).Infof("Chown on basedir %s done", baseDir)
-
-	if err = util.CheckNotSymlink(emptyDirBasePath); err != nil {
-		return nil, fmt.Errorf("failed to verify volume directory before changing ownership: %w", err)
-	}
-	// Changing ownership of base path directory.
-	// Full path: /var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes/my-vol
-	if err = os.Lchown(emptyDirBasePath, webhook.NobodyUID, webhook.NobodyGID); err != nil {
-		return nil, fmt.Errorf("failed to change ownership on emptyDirBasePath: %w", err)
-	}
-	_, err = os.Stat(emptyDirBasePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to verify the emptyDirBasePath: %w", err)
+	// Disable Go's automatic unlink-on-close because procSocketPath references
+	// volDirFd, which is closed when createSocket returns. CleanupSocket unlinks
+	// the socket safely via SafeUnlinkFileNoFollow during NodeUnpublishVolume.
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
 	}
 
-	klog.V(4).Infof("Chown on emptyDirBasePath %s success", emptyDirBasePath)
-
-	if err := util.CheckNotSymlink(targetSocketPath); err != nil {
-		return nil, fmt.Errorf("failed to verify socket path before changing ownership: %w", err)
+	// Step 5: Verify the created entry inside volDirFd is a socket (not a symlink)
+	// and change its ownership using fchownat(AT_SYMLINK_NOFOLLOW).
+	var st unix.Stat_t
+	if err := unix.Fstatat(volDirFd, socketName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		_ = l.Close()
+		return nil, fmt.Errorf("failed to verify socket in emptyDir: %w", err)
 	}
-	// Changing ownership of socket itself.
-	// Full path: /var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~empty-dir/gke-gcsfuse-tmp/.volumes/my-vol/socket
-	if err = os.Lchown(targetSocketPath, webhook.NobodyUID, webhook.NobodyGID); err != nil {
+	if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		_ = l.Close()
+		return nil, fmt.Errorf("%w: socket path %q", util.ErrSymlinkDetected, filepath.Join(emptyDirBasePath, socketName))
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFSOCK {
+		_ = l.Close()
+		return nil, fmt.Errorf("expected Unix socket at %q, found mode %#o", filepath.Join(emptyDirBasePath, socketName), st.Mode)
+	}
+	if err := fchownatFunc(volDirFd, socketName, webhook.NobodyUID, webhook.NobodyGID, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		_ = l.Close()
 		return nil, fmt.Errorf("failed to change ownership on targetSocketPath: %w", err)
 	}
+	klog.V(4).Infof("Chown on targetSocketPath %s success", filepath.Join(emptyDirBasePath, socketName))
 
-	klog.V(4).Infof("Chown on targetSocketPath %s success", targetSocketPath)
-	if _, err = os.Stat(targetSocketPath); err != nil {
-		return nil, fmt.Errorf("failed to verify the targetSocketPath: %w", err)
-	}
-
-	if err = util.CheckAndDeleteStaleFile(emptyDirBasePath, "config.yaml"); err != nil {
-		klog.Errorf("checkAndDeleteConfigFile err %s", err)
+	// Clean up stale config.yaml, error, ready, and kernel-params.json files directly on the
+	// pinned volDirFd before returning the listener (so cleanup runs before the sidecar receives
+	// the FUSE file descriptor and cannot race with a symlink swap):
+	// 1. We can keep visibility into sidecar failures through subsequent NodePublishVolume calls.
+	// 2. SLOs report sidecar failures.
+	// 3. Stale error files are cleared before sidecar startup to prevent false-positive NPV failures.
+	// 4. We avoid applying stale kernel parameter configurations to new mount points.
+	// 5. A stale ready file would let the sidecar startup probe pass before gcsfuse mounts.
+	for _, staleFile := range []string{util.ConfigFileName, util.ErrorFileName, util.ReadyFileName, util.GCSFuseKernelParamsFileName} {
+		if err := util.SafeUnlinkAt(volDirFd, staleFile); err != nil {
+			klog.Errorf("failed to delete stale %s file: %v", staleFile, err)
+		}
 	}
 
 	return l, nil
@@ -276,14 +303,22 @@ func (m *Mounter) CleanupSocket(target string) {
 		klog.Warningf("Failed to parse pod ID and volume name from target path %q: %v.", target, err)
 		return
 	}
-	socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
-	socketPath := filepath.Join(socketBasePath, socketName)
-	if err := syscall.Unlink(socketPath); err != nil {
-		if !os.IsNotExist(err) {
+
+	// Unlink the socket inside the pod's emptyDir by walking from the trusted
+	// emptyDir root with O_NOFOLLOW on every intermediate component rather than
+	// dereferencing socketBasePath, so a tenant-swapped ".volumes" or "<vol>"
+	// symlink cannot redirect the privileged unlink onto a host path.
+	emptyDirBasePath, err := util.PrepareEmptyDir(target, false)
+	if err != nil {
+		klog.Errorf("refusing to clean up socket for target %q: %v", target, err)
+	} else {
+		socketPath := filepath.Join(emptyDirBasePath, socketName)
+		if err := util.SafeUnlinkFileNoFollow(socketPath); err != nil {
 			klog.Errorf("failed to clean up socket %q: %v", socketPath, err)
 		}
 	}
 
+	socketBasePath := util.GetSocketBasePath(podUID, volumeName, m.fuseSocketDir)
 	if err := os.Remove(socketBasePath); err != nil {
 		if !os.IsNotExist(err) {
 			klog.Errorf("failed to clean up socket base path %q: %v", socketBasePath, err)
@@ -291,8 +326,76 @@ func (m *Mounter) CleanupSocket(target string) {
 	}
 }
 
-func startAcceptConn(l net.Listener, logPrefix string, msg []byte, fd int, cancel context.CancelFunc) {
+// addProfileVolume adds an LSSD volume or LSSD override volume to the Pod's state.
+func (m *Mounter) addProfileVolume(podID, volumeName string, lssdEnabled bool, lssdOverrideBytes int64) {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	if m.podProfiles == nil {
+		m.podProfiles = make(map[string]*podProfileState)
+	}
+	st := m.podProfiles[podID]
+	if st == nil {
+		st = &podProfileState{
+			lssdVolumes:   make(map[string]struct{}),
+			lssdOverrides: make(map[string]int64),
+		}
+		m.podProfiles[podID] = st
+	}
+	if lssdEnabled {
+		st.lssdVolumes[volumeName] = struct{}{}
+		delete(st.lssdOverrides, volumeName)
+	} else if lssdOverrideBytes > 0 || lssdOverrideBytes == -1 {
+		st.lssdOverrides[volumeName] = lssdOverrideBytes
+		delete(st.lssdVolumes, volumeName)
+	}
+	st.pending++
+}
+
+// podCacheUsage returns the LSSD volume count and total LSSD override bytes for this Pod.
+func (m *Mounter) podCacheUsage(podID string) profiles.PodCacheUsage {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	st := m.podProfiles[podID]
+	if st == nil {
+		return profiles.PodCacheUsage{LSSDVolumeCount: 1}
+	}
+	usage := profiles.PodCacheUsage{LSSDVolumeCount: len(st.lssdVolumes)}
+	for _, overrideBytes := range st.lssdOverrides {
+		if overrideBytes == -1 {
+			usage.HasInfiniteLSSDOverride = true
+		} else if overrideBytes > 0 {
+			if overrideBytes > math.MaxInt64-usage.LSSDReservedBytes {
+				usage.LSSDReservedBytes = math.MaxInt64
+			} else {
+				usage.LSSDReservedBytes += overrideBytes
+			}
+		}
+	}
+	return usage
+}
+
+// doneProfileVolume marks one volume listener as finished and deletes the Pod entry once all listeners exit.
+// Volume entries stay in the map until the last listener exits so later volumes still see the full count.
+func (m *Mounter) doneProfileVolume(podID string) {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	st := m.podProfiles[podID]
+	if st == nil {
+		return
+	}
+	st.pending--
+	if st.pending <= 0 {
+		delete(m.podProfiles, podID)
+	}
+}
+
+// startAcceptConn waits for the sidecar to connect, splits the V2 LSSD cache budget if needed,
+// and sends the /dev/fuse fd and MountConfig over the Unix socket.
+func (m *Mounter) startAcceptConn(l net.Listener, logPrefix, source, podID string, sidecarMountOptions []string, profile *profiles.ProfileConfig, msg []byte, fd int, cancel context.CancelFunc) {
 	defer cancel()
+	if profile != nil {
+		defer m.doneProfileVolume(podID)
+	}
 
 	klog.V(4).Infof("%v start to accept connections to the listener.", logPrefix)
 	a, err := l.Accept()
@@ -302,6 +405,20 @@ func startAcceptConn(l net.Listener, logPrefix string, msg []byte, fd int, cance
 		return
 	}
 	defer a.Close()
+
+	if profile.LSSDFileCacheEnabled() {
+		finalOpts := profile.SplitCacheBudgets(sidecarMountOptions, m.podCacheUsage(podID))
+		mc := sidecarmounter.MountConfig{
+			BucketName: source,
+			Options:    finalOpts,
+		}
+		msg, err = json.Marshal(mc)
+		if err != nil {
+			klog.Errorf("%v failed to marshal sidecar mounter MountConfig %v: %v", logPrefix, mc, err)
+
+			return
+		}
+	}
 
 	klog.V(4).Infof("%v start to send file descriptor and mount options", logPrefix)
 	if err = util.SendMsg(a, fd, msg); err != nil {

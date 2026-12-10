@@ -33,6 +33,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/semver"
+	"golang.org/x/sys/unix"
 	compute "google.golang.org/api/compute/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -61,7 +63,9 @@ const (
 	FileCacheMediumConst                = "file-cache-medium"
 	EnableGCSFuseKernelParams           = "enable-gcsfuse-kernel-params"
 	GCSFuseKernelParamsFileName         = "kernel-params.json"
+	ConfigFileName                      = "config.yaml"
 	ErrorFileName                       = "error"
+	ReadyFileName                       = "ready"
 	MediumRAM                           = "ram"
 	MediumLSSD                          = "lssd"
 	OptInHnw                            = "hnw-ksa"
@@ -79,6 +83,7 @@ const (
 	AutoGoMemLimitRatioConst            = "auto-gomemlimit-ratio"
 	GoMemLimitCgroupPercentage          = 0.95
 	StorageEndpointInternal             = "storage-endpoint-internal"
+	EnableGrpcByDefaultConst            = "enable-grpc-by-default"
 	KubeletDir                          = "/var/lib/kubelet"
 	KubeletPluginsGCSFuseDir            = "/var/lib/kubelet/plugins/kubernetes.io/csi/gcsfuse.csi.storage.gke.io"
 	VolumeContextKeyPVName              = "csi.storage.k8s.io/pv/name"
@@ -120,6 +125,11 @@ var (
 
 	readAheadKBMountFlagRegex               = regexp.MustCompile(readAheadKBMountFlagRegexPattern)
 	nodeFuseMaxRequestLimitKBMountFlagRegex = regexp.MustCompile(nodeFuseMaxRequestLimitKBMountFlagRegexPattern)
+
+	managedSidecarRegexAR       = regexp.MustCompile(`.*/gke-release(-staging)?/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+(-[a-zA-Z0-9]+)*-gke\.\d+\.*`)
+	managedSidecarRegexGCR      = regexp.MustCompile(`^(gke|staging-gke|master-gke)\.gcr\.io/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+(-[a-zA-Z0-9]+)*-gke\.\d+.*`)
+	strictManagedSidecarRegexAR = regexp.MustCompile(`^(gcr\.io|[^/]*\.gcr\.io|[^/]*-docker\.pkg\.dev)/gke-release(-staging)?(/gke-release)?/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+(-[a-zA-Z0-9]+)*-gke\.\d+.*`)
+	customerVersionRegex        = regexp.MustCompile(`^(v\d+\.\d+\.\d+)(?:-[a-zA-Z0-9]+)+(-gke\.\d+.*)$`)
 )
 
 // ConvertLabelsStringToMap converts the labels from string to map
@@ -221,16 +231,38 @@ func ParsePodIDVolumeFromTargetpath(targetPath string) (string, string, error) {
 }
 
 func PrepareEmptyDir(targetPath string, createEmptyDir bool) (string, error) {
-	_, _, err := ParsePodIDVolumeFromTargetpath(targetPath)
+	_, volumeName, err := ParsePodIDVolumeFromTargetpath(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse volume name from target path %q: %w", targetPath, err)
 	}
+	if err := validatePathComponent(volumeName); err != nil {
+		return "", fmt.Errorf("invalid volume name in target path %q: %w", targetPath, err)
+	}
 
-	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/.volumes/$1", SidecarContainerTmpVolumeName))
+	emptyDirBasePath := emptyReplacementRegexp.ReplaceAllString(targetPath, fmt.Sprintf("kubernetes.io~empty-dir/%v/%v/$1", SidecarContainerTmpVolumeName, EmptyDirVolumesSubdir))
+	emptyDirRoot := filepath.Dir(filepath.Dir(emptyDirBasePath))
 
 	if createEmptyDir {
-		if err := os.MkdirAll(emptyDirBasePath, 0o750); err != nil {
+		// Ensure the trusted kubelet emptyDir root exists (no-op in production where
+		// kubelet pre-creates gke-gcsfuse-tmp; supports synthetic temp trees in tests).
+		if err := os.MkdirAll(emptyDirRoot, 0o750); err != nil {
+			return "", fmt.Errorf("mkdir failed for emptyDir root %q: %w", emptyDirRoot, err)
+		}
+		// Walk/create ".volumes/<volumeName>" component-by-component with O_NOFOLLOW
+		// so a tenant-swapped ".volumes" symlink cannot redirect directory creation.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, true, 0o750)
+		if err != nil {
 			return "", fmt.Errorf("mkdir failed for path %q: %w", emptyDirBasePath, err)
+		}
+		_ = unix.Close(dirFd)
+	} else {
+		// Even when not creating directories, reject any symlink planted at ".volumes"
+		// or "<volumeName>" if the emptyDir root already exists on disk.
+		dirFd, err := OpenDirNoFollow(emptyDirRoot, []string{EmptyDirVolumesSubdir, volumeName}, false, 0)
+		if err == nil {
+			_ = unix.Close(dirFd)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("failed to verify emptyDir path %q: %w", emptyDirBasePath, err)
 		}
 	}
 
@@ -255,28 +287,20 @@ func GetSocketBasePath(podUID, volumeName, fuseSocketDir string) string {
 }
 
 func CheckAndDeleteStaleFile(dirPath, fileName string) error {
+	if dirPath == "" {
+		return fmt.Errorf("empty directory path for stale file %q", fileName)
+	}
+	if err := validatePathComponent(fileName); err != nil {
+		return fmt.Errorf("invalid stale file name %q: %w", fileName, err)
+	}
+
+	// Traverse untrusted components under gke-gcsfuse-tmp with O_NOFOLLOW and
+	// unlink via unix.Unlinkat on the pinned directory descriptor so a swapped
+	// ".volumes" or "<vol>" symlink cannot redirect privileged file deletion.
 	filePath := filepath.Join(dirPath, fileName)
-
-	// Use os.Stat to check for file existence.
-	if _, err := os.Stat(filePath); err != nil {
-		if os.IsNotExist(err) {
-			// File does not exist.
-			klog.V(4).Infof("File '%s' not found in '%s'. No action needed.", fileName, dirPath)
-
-			return nil
-		}
-		// Other error occurred (e.g., permissions issue, directory not found)
-		return fmt.Errorf("error checking for stale file '%s' in '%s': %w", fileName, dirPath, err)
+	if err := SafeUnlinkFileNoFollow(filePath); err != nil {
+		return fmt.Errorf("failed to delete stale file %q: %w", filePath, err)
 	}
-
-	// Stale file exists.
-	klog.V(4).Infof("File '%s' found in '%s'. Attempting to delete...", fileName, dirPath)
-
-	// Delete the file.
-	if deleteErr := os.Remove(filePath); deleteErr != nil {
-		return fmt.Errorf("failed to delete file '%s': %w", filePath, deleteErr)
-	}
-	klog.Infof("Stale file '%s' successfully deleted", fileName)
 
 	return nil
 }
@@ -357,19 +381,6 @@ func GetCloudProfilerServiceVersion(podName, podUID string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s_%s", podName, podUID)
-}
-
-// CheckNotSymlink verifies that the given path is not a symbolic link.
-// This is used to prevent TOCTOU symlink takeover attacks.
-func CheckNotSymlink(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("failed to stat path %q: %w", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("security error: path %q is a symlink", path)
-	}
-	return nil
 }
 
 // IsDirMounted checks if the path is already a mount point.
@@ -590,4 +601,46 @@ func ApplySysfsConfig(targetMountPath string, sysfsBDI map[string]int64, mountOp
 			}
 		}()
 	}
+}
+
+// IsManagedSidecarImage reports whether imageName is a GKE managed sidecar image.
+func IsManagedSidecarImage(imageName string) bool {
+	return managedSidecarRegexAR.MatchString(imageName) || managedSidecarRegexGCR.MatchString(imageName)
+}
+
+// IsStrictManagedSidecarImage is like IsManagedSidecarImage, but only accepts Google owned registries for AR images.
+func IsStrictManagedSidecarImage(imageName string) bool {
+	return strictManagedSidecarRegexAR.MatchString(imageName) || managedSidecarRegexGCR.MatchString(imageName)
+}
+
+// IsSidecarVersionSupportedForGivenFeature reports whether the sidecar image supports a feature that needs at least sidecarMinSupportedVersion.
+func IsSidecarVersionSupportedForGivenFeature(imageName, sidecarMinSupportedVersion string, assumeGoodSidecarVersion bool) bool {
+	if imageName == "" {
+		return false
+	}
+
+	if assumeGoodSidecarVersion {
+		klog.V(4).Infof("Assuming good sidecar version from flag")
+		return true
+	}
+
+	// If the image is from our non-managed testgrid, just assume the sidecar version is supported
+	// since it's built off latest code in main
+	klog.V(4).Infof("Doing version check to enable managed sidecar features for sidecar image %s, need minimum supported version %s", imageName, sidecarMinSupportedVersion)
+	if strings.Contains(imageName, "prow-gob-internal-boskos") || strings.Contains(imageName, "oss-gcp-community") {
+		return true
+	}
+
+	if !IsManagedSidecarImage(imageName) {
+		klog.Warningf("sidecarMinSupportedVersion check skipped since this %q is not a GKE managed image", imageName)
+		return false
+	}
+	imageVersion := strings.Split(strings.Split(imageName, ":")[1], "@")[0]
+	imageVersion = customerVersionRegex.ReplaceAllString(imageVersion, "$1$2")
+	if semver.Compare(imageVersion, sidecarMinSupportedVersion) >= 0 {
+		klog.Infof("managed sidecar version satisfies the minimum required version %q", sidecarMinSupportedVersion)
+		return true
+	}
+
+	return false
 }

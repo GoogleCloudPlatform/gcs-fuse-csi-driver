@@ -36,12 +36,16 @@ import (
 type FakeNodeConfig struct {
 	IsWorkloadIdentityEnabled bool
 	MachineType               string
+	KubeletVersion            string
+	PodCIDRs                  []string
 	Status                    corev1.NodeStatus
+	Annotations               map[string]string
 }
 
 type FakePodConfig struct {
 	Name               string
 	Namespace          string
+	Annotations        map[string]string
 	HostNetworkEnabled bool
 	SidecarLimits      corev1.ResourceList
 	DeletionTimestamp  *metav1.Time
@@ -101,6 +105,7 @@ type FakeClientset struct {
 	ListPodErr        error
 	GetPodErr         error
 	GetPodTemplateErr error
+	GetPVErr          error
 }
 
 func NewFakeClientset() *FakeClientset {
@@ -153,9 +158,10 @@ func (c *FakeClientset) CreatePod(podConfig FakePodConfig) {
 
 	c.fakePod = &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      podConfig.Name,
-			Namespace: podConfig.Namespace,
-			UID:       podConfig.UID,
+			Name:        podConfig.Name,
+			Namespace:   podConfig.Namespace,
+			Annotations: podConfig.Annotations,
+			UID:         podConfig.UID,
 		},
 		Spec: corev1.PodSpec{
 			Containers: func() []corev1.Container {
@@ -227,8 +233,9 @@ func (c *FakeClientset) CreatePod(podConfig FakePodConfig) {
 func (c *FakeClientset) CreateNode(nodeConfig FakeNodeConfig) {
 	c.fakeNode = &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   "",
-			Labels: map[string]string{},
+			Name:        "",
+			Labels:      map[string]string{},
+			Annotations: nodeConfig.Annotations,
 		},
 	}
 
@@ -237,7 +244,11 @@ func (c *FakeClientset) CreateNode(nodeConfig FakeNodeConfig) {
 	if c.fakeNode.Labels[MachineTypeKey] == "" {
 		c.fakeNode.Labels[MachineTypeKey] = "e2-medium"
 	}
+	c.fakeNode.Spec.PodCIDRs = nodeConfig.PodCIDRs
 	c.fakeNode.Status = nodeConfig.Status
+	if nodeConfig.KubeletVersion != "" {
+		c.fakeNode.Status.NodeInfo.KubeletVersion = nodeConfig.KubeletVersion
+	}
 }
 
 func (c *FakeClientset) CreatePV(pvConfig FakePVConfig) {
@@ -319,6 +330,10 @@ func (c *FakeClientset) GetPod(namespace, name string) (*corev1.Pod, error) {
 	return c.fakePod, nil
 }
 
+func (c *FakeClientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, error) {
+	return c.GetPod(namespace, name)
+}
+
 func (c *FakeClientset) GetMounterPod(namespace, name string) (*corev1.Pod, error) {
 	return c.GetPod(namespace, name)
 }
@@ -330,6 +345,9 @@ func (c *FakeClientset) GetNode(name string) (*corev1.Node, error) {
 }
 
 func (c *FakeClientset) GetPV(name string) (*corev1.PersistentVolume, error) {
+	if c.GetPVErr != nil {
+		return nil, c.GetPVErr
+	}
 	if pv, ok := c.fakePVs[name]; ok {
 		return pv, nil
 	}

@@ -19,6 +19,7 @@ package profiles
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,7 @@ import (
 	v1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -85,10 +87,29 @@ const (
 // ProfileConfig holds the consolidated configuration for a volume profile,
 // derived from PersistentVolume annotations and StorageClass parameters.
 type ProfileConfig struct {
-	pvDetails   *pvDetails   // Details extracted from the PersistentVolume.
-	nodeDetails *nodeDetails // Details extracted from the Node.
-	scDetails   *scDetails   // Details extracted from the SC.
-	podDetails  *podDetails  // Details extracted from the Pod.
+	pvDetails                  *pvDetails              // Details extracted from the PersistentVolume.
+	nodeDetails                *nodeDetails            // Details extracted from the Node.
+	scDetails                  *scDetails              // Details extracted from the SC.
+	podDetails                 *podDetails             // Details extracted from the Pod.
+	useProfilesV2              bool                    // Whether this PV uses the V2 recommendation path.
+	deferredRecommendation     *deferredRecommendation // Saved on V2 so LSSD budget splitting and logging can wait until the sidecar connects.
+	lssdFileCacheOverrideBytes int64                   // User's file-cache size override on LSSD in bytes (>0 finite, -1 infinite, 0 ignored/unset).
+}
+
+// PodCacheUsage holds the LSSD volume count and overrides for one Pod.
+// Only volumes in the same Pod are counted, not other Pods on the node.
+type PodCacheUsage struct {
+	LSSDVolumeCount         int   // LSSD volumes in the Pod that share the remaining budget (excludes override volumes).
+	LSSDReservedBytes       int64 // Total bytes taken by finite positive file-cache overrides in the Pod.
+	HasInfiniteLSSDOverride bool  // True if any volume in the Pod set file-cache:max-size-mb:-1.
+}
+
+// deferredRecommendation saves the V2 recommendation inputs until SplitCacheBudgets runs on sidecar connect.
+type deferredRecommendation struct {
+	recommendation         *recommendation
+	overrides              *cacheOverrides
+	memoryBudget           int64 // Already divided by profileVolumeCount.
+	ephemeralStorageBudget int64 // Full Pod LSSD budget; split when SplitCacheBudgets runs.
 }
 
 // pvDetails holds a parsed summary of information about a PersistentVolume that are relevant to the recommender.
@@ -110,11 +131,13 @@ type nodeDetails struct {
 
 // podDetails holds a parsed summary of information about a Pod that are relevant to the recommender.
 type podDetails struct {
-	containerLimits *parsedResourceList
-	namespace       string
-	name            string // The name of the Pod.
-	containerName   string // The name of the container (sidecar or mounter).
-	labels          map[string]string
+	containerLimits    *parsedResourceList
+	namespace          string
+	name               string // The name of the Pod.
+	containerName      string // The name of the container (sidecar or mounter).
+	labels             map[string]string
+	profileVolumeCount int  // Number of profile volumes in the Pod from annotation, or 1 if unset or invalid.
+	lssdVolumeCount    *int // LSSD volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
 }
 
 // scDetails holds a parsed summary of information about a StorageClass that are relevant to the recommender.
@@ -168,6 +191,142 @@ type BuildProfileConfigParams struct {
 	NodeName            string
 	IsInitContainer     bool
 	Pod                 *corev1.Pod
+	EnableProfilesV2    bool
+	VolumeContext       map[string]string
+	IsEphemeral         bool
+}
+
+// NeedsBucketLocationType reports whether the bucket's location type is needed to skip
+// LSSD file cache on zonal buckets. Returns false when LSSD file cache won't be recommended
+// or the user already overrode the file cache.
+func (c *ProfileConfig) NeedsBucketLocationType(userMountOptions []string) bool {
+	if c == nil || !c.useProfilesV2 || c.nodeDetails == nil || c.scDetails == nil || c.customFileCacheEnabled() {
+		return false
+	}
+	if c.nodeDetails.nodeType == nodeTypeTPU || !c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation {
+		return false
+	}
+	if !slices.Contains(c.scDetails.fileCacheMediumPriority[c.nodeDetails.nodeType], util.MediumLSSD) {
+		return false
+	}
+	var containerEphemeralLimit int64
+	if c.podDetails != nil && c.podDetails.containerLimits != nil {
+		containerEphemeralLimit = c.podDetails.containerLimits.ephemeralStorageBytes
+	}
+	if c.nodeDetails.nodeAllocatables == nil || calculateFuseResourceBudget(c.nodeDetails.nodeAllocatables.ephemeralStorageBytes, c.scDetails.fuseEphemeralStorageAllocatableFactor, containerEphemeralLimit) <= 0 {
+		return false
+	}
+	mergedMountOptions, err := mergeMountOptionsOnMissingKeys(userMountOptions, c.scDetails.mountOptions)
+	if err != nil {
+		return false
+	}
+	overrides, err := c.parseCacheOverrides(mergedMountOptions)
+	return err == nil && overrides.fileCacheBytes == nil
+}
+
+// SetBucketLocationType records the bucket's location type for cache recommendation and logging.
+func (c *ProfileConfig) SetBucketLocationType(locationType string) {
+	if c == nil || c.pvDetails == nil {
+		return
+	}
+	c.pvDetails.locationType = locationType
+}
+
+// LSSDFileCacheEnabled reports whether Profiles V2 recommended a Local SSD file cache for this volume.
+func (c *ProfileConfig) LSSDFileCacheEnabled() bool {
+	return c != nil && c.useProfilesV2 && c.deferredRecommendation != nil &&
+		c.deferredRecommendation.recommendation.fileCacheBytes != 0 &&
+		c.deferredRecommendation.recommendation.fileCacheMedium == util.MediumLSSD
+}
+
+// LSSDFileCacheOverrideBytes returns the user's file-cache override in bytes if it uses node LSSD
+// (>0 for a fixed size, -1 for infinite, or 0 if unset/disabled/not on LSSD).
+func (c *ProfileConfig) LSSDFileCacheOverrideBytes() int64 {
+	if c == nil || !c.useProfilesV2 {
+		return 0
+	}
+	return c.lssdFileCacheOverrideBytes
+}
+
+// SplitCacheBudgets subtracts any finite LSSD overrides in the Pod, divides the leftover LSSD budget
+// across LSSD volumes, updates file-cache:max-size-mb, and logs the final recommendation.
+// Call this even when LSSDVolumeCount is 1 so the deferred recommendation log still gets printed.
+// Only volumes in the same Pod are counted, not other Pods on the node.
+func (c *ProfileConfig) SplitCacheBudgets(mountOptions []string, usage PodCacheUsage) []string {
+	if !c.LSSDFileCacheEnabled() {
+		return mountOptions
+	}
+	lssdVolumeCount := usage.LSSDVolumeCount
+	if lssdVolumeCount < 1 {
+		lssdVolumeCount = 1
+	}
+
+	rec := *c.deferredRecommendation.recommendation
+	ephemeralBudget := c.deferredRecommendation.ephemeralStorageBudget
+	updated := mountOptions
+
+	if usage.HasInfiniteLSSDOverride {
+		klog.Warningf("Another volume in Pod %s/%s has an infinite (-1) file cache override; splitting remaining LSSD file cache budget for PV %q.", c.podDetails.namespace, c.podDetails.name, c.pvDetails.name)
+	}
+
+	if usage.LSSDReservedBytes > 0 || lssdVolumeCount > 1 {
+		origBudget := ephemeralBudget
+		if usage.LSSDReservedBytes >= ephemeralBudget {
+			ephemeralBudget = 0
+		} else if usage.LSSDReservedBytes > 0 {
+			ephemeralBudget -= usage.LSSDReservedBytes
+		}
+		ephemeralBudget /= int64(lssdVolumeCount)
+		// In V2, an LSSD file cache gets the full remaining ephemeral storage budget.
+		rec.fileCacheBytes = ephemeralBudget
+		if rec.fileCacheBytes == 0 {
+			if usage.LSSDReservedBytes > 0 {
+				klog.Warningf("File cache overrides (%d MiB) in Pod %s/%s leave no ephemeral storage budget (budget %d MiB across %d LSSD volumes); disabling file cache for PV %q.", bytesToMiB(usage.LSSDReservedBytes), c.podDetails.namespace, c.podDetails.name, bytesToMiB(origBudget), lssdVolumeCount, c.pvDetails.name)
+			}
+			rec.fileCacheMedium = ""
+		}
+
+		newOpt := fmt.Sprintf("%s:%d", fileCacheConfigFileKey, bytesToMiB(rec.fileCacheBytes))
+		updated = slices.Clone(mountOptions)
+		replaced := false
+		for i, opt := range updated {
+			if key, _ := getMountOptionKey(opt); key == fileCacheConfigFileKey {
+				updated[i] = newOpt
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			klog.Errorf("Expected mount option %q not found when splitting LSSD file cache for PV %q", fileCacheConfigFileKey, c.pvDetails.name)
+		}
+		if rec.fileCacheBytes == 0 {
+			updated = slices.DeleteFunc(updated, func(opt string) bool {
+				key, _ := getMountOptionKey(opt)
+				return strings.EqualFold(key, util.FileCacheMediumConst)
+			})
+		}
+	}
+
+	logCfg := *c
+	podCopy := *c.podDetails
+	podCopy.lssdVolumeCount = ptr.To(lssdVolumeCount)
+	logCfg.podDetails = &podCopy
+	if err := logRecommendation(&logCfg, &rec, &cacheRequirements{}, c.deferredRecommendation.overrides, c.deferredRecommendation.memoryBudget, ephemeralBudget); err != nil {
+		klog.Errorf("Failed to log recommendation for PV %q: %v", c.pvDetails.name, err)
+	}
+	return updated
+}
+
+// MergeSCMountOptionsOnMissingKeys returns userMountOptions merged with the StorageClass mount options.
+func (c *ProfileConfig) MergeSCMountOptionsOnMissingKeys(userMountOptions []string) []string {
+	if c == nil || c.scDetails == nil {
+		return userMountOptions
+	}
+	merged, err := mergeMountOptionsOnMissingKeys(userMountOptions, c.scDetails.mountOptions)
+	if err != nil {
+		return userMountOptions
+	}
+	return merged
 }
 
 // MergeVolumeAttributesOnRecommendedMissingKeys returns the a copy of the input map, merged with the profile's.
@@ -184,6 +343,11 @@ func (c *ProfileConfig) MergeVolumeAttributesOnRecommendedMissingKeys(input map[
 // volumeAttributeKeys is used to filter parameters from the StorageClass that should be
 // treated as volume attributes.
 func BuildProfileConfig(params *BuildProfileConfigParams) (*ProfileConfig, error) {
+	if params.IsEphemeral {
+		klog.V(6).Info("Volume is ephemeral, disabling profiles feature for this volume")
+		return nil, nil
+	}
+
 	var volumeName string
 	if params.TargetPath != "" {
 		// Get the PV name from target path.
@@ -200,22 +364,39 @@ func BuildProfileConfig(params *BuildProfileConfigParams) (*ProfileConfig, error
 		return nil, status.Error(codes.Internal, "volume name cannot be empty")
 	}
 
-	// Get the PV object using the PV name.
-	pv, err := params.Clientset.GetPV(volumeName)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// Skip the profiles feature for ephemeral volumes.
-			klog.V(6).Infof("pv %q not found: %v, disabling profiles feature for this volume", volumeName, err)
+	useV2 := params.EnableProfilesV2
+
+	var (
+		pv     *corev1.PersistentVolume
+		scName string
+	)
+	if useV2 {
+		// New PVs get gke-gcsfuse/storage-class-name injected into VolumeAttributes by the webhook
+		// on creation, letting us skip GetPV. Pre-existing PVs lack it and fall back to GetPV below.
+		scName = strings.TrimSpace(params.VolumeContext[webhook.GcsfuseStorageClassNameVolumeAttribute])
+	}
+	if scName == "" {
+		// Get the PV object using the PV name.
+		var err error
+		pv, err = params.Clientset.GetPV(volumeName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				// Skip the profiles feature for non-profile PVs (not in the label-filtered node cache).
+				klog.V(6).Infof("pv %q not found: %v, disabling profiles feature for this volume", volumeName, err)
+				return nil, nil
+			}
+			return nil, status.Errorf(codes.Internal, "failed to get pv %q: %v", volumeName, err)
+		}
+		if pv == nil {
+			return nil, status.Errorf(codes.Internal, "pv %q cannot be nil", volumeName)
+		}
+
+		// Get the StorageClassName from the PV object.
+		scName = pv.Spec.StorageClassName
+		if scName == "" {
+			klog.V(6).Infof("pv %q has empty StorageClassName, disabling profiles feature for this volume", pv.Name)
 			return nil, nil
 		}
-		return nil, status.Errorf(codes.Internal, "failed to get pv %q: %v", volumeName, err)
-	}
-
-	// Get the StorageClassName from the PV object.
-	scName := pv.Spec.StorageClassName
-	if scName == "" {
-		klog.V(6).Infof("pv %q has empty StorageClassName, disabling profiles feature for this volume", pv.Name)
-		return nil, nil
 	}
 
 	// Get the StorageClass object from the StorageClassName.
@@ -236,16 +417,24 @@ func BuildProfileConfig(params *BuildProfileConfigParams) (*ProfileConfig, error
 	// At this point, we are sure that the user is attempting to use the volume with
 	// the profiles feature, so we start returning errors.
 
-	// Get the scDetails from the StorageClass object.
-	scDetails, err := buildSCDetails(pv, sc, params.VolumeAttributeKeys)
+	volumeAttributes := pvVolumeAttributes(pv)
+	if pv == nil {
+		volumeAttributes = params.VolumeContext
+	}
+	scDetails, err := buildSCDetails(volumeAttributes, sc, params.VolumeAttributeKeys, useV2)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "failed to get StorageClass details: %v", err)
 	}
 
-	// Get the PV details from the PV object's annotations.
-	pvDetails, err := buildPVDetails(pv)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to get PV details from annotations for %q: %v", pv.Name, err)
+	var pvDetailsObj *pvDetails
+	if useV2 {
+		pvDetailsObj = &pvDetails{name: volumeName}
+	} else {
+		// Get the PV details from the PV object's annotations.
+		pvDetailsObj, err = buildPVDetails(pv)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to get PV details from annotations for %q: %v", pv.Name, err)
+		}
 	}
 
 	// Get the Node object using the Node name.
@@ -278,12 +467,16 @@ func BuildProfileConfig(params *BuildProfileConfigParams) (*ProfileConfig, error
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get pod details: %v", err)
 	}
+	if useV2 {
+		podDetails.profileVolumeCount = parseProfileVolumeCount(pod)
+	}
 
 	return &ProfileConfig{
-		pvDetails:   pvDetails,
-		nodeDetails: nodeDetails,
-		scDetails:   scDetails,
-		podDetails:  podDetails,
+		pvDetails:     pvDetailsObj,
+		nodeDetails:   nodeDetails,
+		scDetails:     scDetails,
+		podDetails:    podDetails,
+		useProfilesV2: useV2,
 	}, nil
 }
 
@@ -310,18 +503,20 @@ type GCSFuseCSIRecommendationLog struct {
 		ContainerName string `json:"containerName,omitempty"`
 	} `json:"target"`
 	InputSignals struct {
-		BucketTotalObjects                   int64  `json:"bucketTotalObjects"`
-		BucketTotalDataSizeBytes             int64  `json:"bucketTotalDataSizeBytes"`
+		BucketTotalObjects                   *int64 `json:"bucketTotalObjects,omitempty"`
+		BucketTotalDataSizeBytes             *int64 `json:"bucketTotalDataSizeBytes,omitempty"`
 		BucketLocationType                   string `json:"bucketLocationType"`
-		BucketHNSEnabled                     bool   `json:"bucketHNSEnabled"`
-		RequiredFileCacheBytes               int64  `json:"requiredFileCacheBytes"`
-		RequiredMetadataStatCacheBytes       int64  `json:"requiredMetadataStatCacheBytes"`
+		BucketHNSEnabled                     *bool  `json:"bucketHNSEnabled,omitempty"`
+		RequiredFileCacheBytes               *int64 `json:"requiredFileCacheBytes,omitempty"`
+		RequiredMetadataStatCacheBytes       *int64 `json:"requiredMetadataStatCacheBytes,omitempty"`
 		NodeType                             string `json:"nodeType"`
 		NodeAllocatableMemoryBytes           int64  `json:"nodeAllocatableMemoryBytes"`
 		NodeAllocatableEphemeralStorageBytes int64  `json:"nodeAllocatableEphemeralStorageBytes"`
 		NodeHasEphemeralStorageLSSD          bool   `json:"nodeHasEphemeralStorageLSSD"`
 		ContainerLimitMemoryBytes            int64  `json:"containerLimitMemoryBytes"`
 		ContainerLimitEphemeralStorageBytes  int64  `json:"containerLimitEphemeralStorageBytes"`
+		ProfileVolumeCount                   *int   `json:"profileVolumeCount,omitempty"`
+		LSSDVolumeCount                      *int   `json:"lssdVolumeCount,omitempty"`
 		FuseBudgetMemoryBytes                int64  `json:"fuseBudgetMemoryBytes"`
 		FuseBudgetEphemeralStorageBytes      int64  `json:"fuseBudgetEphemeralStorageBytes"`
 	} `json:"inputSignals"`
@@ -336,6 +531,17 @@ type GCSFuseCSIRecommendationLog struct {
 // to expand a JSON log with input signals, target information, and decisions used for a complete understanding
 // of the recommendation.
 func logRecommendation(config *ProfileConfig, recommendation *recommendation, requirement *cacheRequirements, overrides *cacheOverrides, memoryBudget, ephemeralStorageBudget int64) error {
+	logJSON, err := marshalRecommendationLog(config, recommendation, requirement, overrides, memoryBudget, ephemeralStorageBudget)
+	if err != nil {
+		return err
+	}
+	// Print the JSON string directly to standard output so it doesn't look like an error.
+	// This bypasses klog's prefixing and one-line formatting.
+	fmt.Println(string(logJSON))
+	return nil
+}
+
+func marshalRecommendationLog(config *ProfileConfig, recommendation *recommendation, requirement *cacheRequirements, overrides *cacheOverrides, memoryBudget, ephemeralStorageBudget int64) ([]byte, error) {
 	summaryMessage := fmt.Sprintf("GCSFuseCSIRecommendation: Recommended cache configs for PV %s and Pod %s/%s:", config.pvDetails.name, config.podDetails.namespace, config.podDetails.name)
 
 	// File cache
@@ -368,15 +574,18 @@ func logRecommendation(config *ProfileConfig, recommendation *recommendation, re
 	logEntry.Target.PodName = fmt.Sprintf("%s/%s", config.podDetails.namespace, config.podDetails.name)
 	logEntry.Target.ContainerName = config.podDetails.containerName
 
-	// Requirements
-	logEntry.InputSignals.RequiredFileCacheBytes = requirement.fileCacheBytes
-	logEntry.InputSignals.RequiredMetadataStatCacheBytes = requirement.metadataStatCacheBytes
-
-	// Bucket signals
-	logEntry.InputSignals.BucketTotalObjects = config.pvDetails.numObjects
-	logEntry.InputSignals.BucketTotalDataSizeBytes = config.pvDetails.totalSizeBytes
+	// Requirements and bucket scan signals only apply to V1.
+	if !config.useProfilesV2 {
+		logEntry.InputSignals.RequiredFileCacheBytes = ptr.To(requirement.fileCacheBytes)
+		logEntry.InputSignals.RequiredMetadataStatCacheBytes = ptr.To(requirement.metadataStatCacheBytes)
+		logEntry.InputSignals.BucketTotalObjects = ptr.To(config.pvDetails.numObjects)
+		logEntry.InputSignals.BucketTotalDataSizeBytes = ptr.To(config.pvDetails.totalSizeBytes)
+		logEntry.InputSignals.BucketHNSEnabled = ptr.To(config.pvDetails.hnsEnabled)
+	} else {
+		logEntry.InputSignals.ProfileVolumeCount = ptr.To(config.podDetails.profileVolumeCount)
+		logEntry.InputSignals.LSSDVolumeCount = config.podDetails.lssdVolumeCount
+	}
 	logEntry.InputSignals.BucketLocationType = config.pvDetails.locationType
-	logEntry.InputSignals.BucketHNSEnabled = config.pvDetails.hnsEnabled
 
 	// Node signals
 	logEntry.InputSignals.NodeType = config.nodeDetails.nodeType
@@ -400,12 +609,9 @@ func logRecommendation(config *ProfileConfig, recommendation *recommendation, re
 	// Marshal the struct to JSON
 	logJSON, err := json.Marshal(logEntry)
 	if err != nil {
-		return fmt.Errorf("failed to marshal json: %v", err)
+		return nil, fmt.Errorf("failed to marshal json: %v", err)
 	}
-	// Print the JSON string directly to standard output so it doesn't look like an error.
-	// This bypasses klog's prefixing and one-line formatting.
-	fmt.Println(string(logJSON))
-	return nil
+	return logJSON, nil
 }
 
 // MergeRecommendedMountOptionsOnMissingKeys generates a slice of recommended mount options for GCS FUSE based on the provided ProfileConfig.
@@ -539,6 +745,10 @@ func recommendCacheConfigs(mountOptions []string, config *ProfileConfig) (*recom
 		return nil, status.Errorf(codes.Internal, "podDetails cannot be nil")
 	}
 
+	if config.useProfilesV2 {
+		return recommendCacheConfigsV2(mountOptions, config)
+	}
+
 	recommendation := &recommendation{}
 
 	// Calculate metadata and file cache requirements.
@@ -568,6 +778,82 @@ func recommendCacheConfigs(mountOptions []string, config *ProfileConfig) (*recom
 	return recommendation, nil
 }
 
+// recommendCacheConfigsV2 calculates recommended cache sizes and medium from node and container resources without bucket scan signals.
+func recommendCacheConfigsV2(mountOptions []string, config *ProfileConfig) (*recommendation, error) {
+	config.deferredRecommendation = nil
+	config.lssdFileCacheOverrideBytes = 0
+	recommendation := &recommendation{}
+
+	// Calculate memory and ephemeral storage budgets.
+	memoryBudget, ephemeralStorageBudget := calculateResourceBudgets(config)
+	if config.podDetails.profileVolumeCount > 1 {
+		memoryBudget /= int64(config.podDetails.profileVolumeCount)
+	}
+
+	// Parse cache overrides found either in the customer's mount options or profile StorageClass.
+	cacheOverrides, err := config.parseCacheOverrides(mountOptions)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to parse cache overrides: %v", err)
+	}
+
+	// Size metadata stat cache to the divided memory budget unless overridden.
+	recommendation.metadataStatCacheBytes, _ = recommendMetadataStatCacheSize(config, memoryBudget, memoryBudget, cacheOverrides.metadataStatCacheBytes)
+
+	// Size file cache from the ephemeral storage budget only (memory budget is 0 so RAM is never selected).
+	recommendation.fileCacheBytes, recommendation.fileCacheMedium, err = recommendFileCacheSizeAndMedium(ephemeralStorageBudget, cacheOverrides.fileCacheBytes, config, 0, ephemeralStorageBudget)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to recommend file cache: %v", err)
+	}
+
+	// Disable local SSD file cache when the bucket location type is unknown or zonal.
+	if loc := config.pvDetails.locationType; recommendation.fileCacheMedium == util.MediumLSSD && (loc == "" || isZonalBucket(loc)) {
+		klog.Infof("Bucket location type is %q for PV %q and Pod %s/%s, disabling file cache.", loc, config.pvDetails.name, config.podDetails.namespace, config.podDetails.name)
+		recommendation.fileCacheBytes = 0
+		recommendation.fileCacheMedium = ""
+	}
+
+	// Save non-zero file-cache overrides that use node LSSD so other LSSD volumes
+	// in the same Pod can subtract fixed overrides or log a warning on -1.
+	if cacheOverrides.fileCacheBytes != nil && !config.customFileCacheEnabled() && config.nodeDetails.hasLocalSSDEphemeralStorageAnnotation && !hasRAMFileCacheMedium(mountOptions) {
+		overrideBytes := *cacheOverrides.fileCacheBytes
+		if overrideBytes == -1 {
+			config.lssdFileCacheOverrideBytes = -1
+		} else if overrideBytes > 0 {
+			if overrideBytes > ephemeralStorageBudget {
+				klog.Warningf("File cache size override %d MiB for PV %q and Pod %s/%s exceeds ephemeral storage budget %d MiB.", bytesToMiB(overrideBytes), config.pvDetails.name, config.podDetails.namespace, config.podDetails.name, bytesToMiB(ephemeralStorageBudget))
+			}
+			config.lssdFileCacheOverrideBytes = overrideBytes
+		}
+	}
+
+	// Wait to log until the sidecar connects so csi_mounter can split the LSSD budget across the Pod first.
+	if recommendation.fileCacheBytes != 0 && recommendation.fileCacheMedium == util.MediumLSSD && !hasRAMFileCacheMedium(mountOptions) {
+		config.deferredRecommendation = &deferredRecommendation{
+			recommendation:         recommendation,
+			overrides:              cacheOverrides,
+			memoryBudget:           memoryBudget,
+			ephemeralStorageBudget: ephemeralStorageBudget,
+		}
+		return recommendation, nil
+	}
+
+	if err := logRecommendation(config, recommendation, &cacheRequirements{}, cacheOverrides, memoryBudget, ephemeralStorageBudget); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to log recommendation: %v", err)
+	}
+	return recommendation, nil
+}
+
+func hasRAMFileCacheMedium(mountOptions []string) bool {
+	isRAM := false
+	for _, opt := range mountOptions {
+		key, val := getMountOptionKey(opt)
+		if strings.EqualFold(key, util.FileCacheMediumConst) {
+			isRAM = strings.EqualFold(val, util.MediumRAM)
+		}
+	}
+	return isRAM
+}
+
 // recommendFileCacheSizeAndMedium determines the optimal file cache size and medium.
 // It iterates through a prioritized list of storage mediums (e.g., RAM, LSSD) based on the `config.nodeDetails.nodeType`.
 // For each medium, it checks if the `cacheRequirements.fileCacheBytes` can be satisfied within the provided
@@ -592,6 +878,10 @@ func recommendFileCacheSizeAndMedium(required int64, override *int64, config *Pr
 	// Determine priority list & perform node type specific checks
 	priorityList, found := config.scDetails.fileCacheMediumPriority[config.nodeDetails.nodeType]
 	if !found {
+		if config.useProfilesV2 {
+			klog.V(6).Infof("No file cache medium priority list found for node type %q, disabling file cache.", config.nodeDetails.nodeType)
+			return 0, "", nil
+		}
 		return 0, "", fmt.Errorf("no file cache medium priority list found for node type %q", config.nodeDetails.nodeType)
 	}
 	klog.V(6).Infof("Using file cache medium priority list for node type %q: %v", config.nodeDetails.nodeType, priorityList)
@@ -612,6 +902,10 @@ func recommendFileCacheSizeAndMedium(required int64, override *int64, config *Pr
 			}
 		case util.MediumLSSD:
 			if config.nodeDetails.nodeType == nodeTypeTPU {
+				if config.useProfilesV2 {
+					klog.Warningf("Medium %q on node type %q is not supported, skipping medium.", medium, config.nodeDetails.nodeType)
+					break
+				}
 				// The customer may have accidentally put LSSD in the priority list for TPU. Fallback to RAM, since it's the only option.
 				klog.Warningf("Medium %q on node type %q is not supported, but was found in priority list %v. Falling back to RAM.", medium, config.nodeDetails.nodeType, priorityList)
 				if required <= memoryBudget {
@@ -676,12 +970,19 @@ func recommendMetadataStatCacheSize(config *ProfileConfig, required, memoryBudge
 	return recommended, memoryBudget
 }
 
+func pvVolumeAttributes(pv *corev1.PersistentVolume) map[string]string {
+	if pv != nil && pv.Spec.CSI != nil {
+		return pv.Spec.CSI.VolumeAttributes
+	}
+	return nil
+}
+
 // parseFloatParameterNonNegative extracts a parameter by key from the params map,
 // parses it as a float64, and returns an error if the value
 // is not a valid float, or the value is negative. If the value is not found, it defaults
 // to an internal value.
-func parseFloatParameterNonNegative(pv *corev1.PersistentVolume, sc *storagev1.StorageClass, key, defaultVal string) (float64, error) {
-	stringVal := profilesutil.AttributeWithSCFallback(pv, sc, key, defaultVal)
+func parseFloatParameterNonNegative(volumeAttributes map[string]string, sc *storagev1.StorageClass, key, defaultVal string) (float64, error) {
+	stringVal := profilesutil.AttributeWithSCFallback(volumeAttributes, sc, key, defaultVal)
 	floatVal, err := strconv.ParseFloat(stringVal, 64)
 	if err != nil {
 		return 0, fmt.Errorf("failed to parse %q: %w", key, err)
@@ -843,6 +1144,20 @@ func buildPodDetails(isInitContainer bool, containerName string, pod *corev1.Pod
 	}, nil
 }
 
+// parseProfileVolumeCount extracts the positive profile volume count from the Pod annotation, returning 1 if unset or invalid.
+func parseProfileVolumeCount(pod *corev1.Pod) int {
+	countStr, ok := pod.Annotations[webhook.GcsfuseProfileVolumeCountAnnotation]
+	if !ok {
+		return 1
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(countStr))
+	if err != nil || count <= 0 {
+		klog.Warningf("Ignoring invalid %q annotation value %q on pod %s/%s, defaulting profile volume count to 1", webhook.GcsfuseProfileVolumeCountAnnotation, countStr, pod.Namespace, pod.Name)
+		return 1
+	}
+	return count
+}
+
 // getContainerResourceRequirements finds the corev1.ResourceRequirements for the
 // specified container within a provided corev1.Pod.
 // The isInitContainer flag dictates whether the function searches in pod.Spec.InitContainers
@@ -868,44 +1183,47 @@ func getContainerResourceRequirements(isInitContainer bool, pod *corev1.Pod, con
 }
 
 // buildSCDetails extracts and validates parameters from a Kubernetes StorageClass
-// object to populate and return an scDetails struct. It checks for required
-// parameters like fuseFileCacheMediumPriority, parses
-// numeric factors, and selects volume attributes based on the provided
-// volumeAttributeKeys. An error is returned if any mandatory parameters are
-// missing or invalid.
-func buildSCDetails(pv *corev1.PersistentVolume, sc *v1.StorageClass, volumeAttributeKeys map[string]struct{}) (*scDetails, error) {
+// object to populate and return an scDetails struct. It parses optional
+// parameters like fuseFileCacheMediumPriority and numeric factors, and selects
+// volume attributes based on the provided volumeAttributeKeys. An error is
+// returned if Parameters is nil or any parameter value is invalid.
+func buildSCDetails(volumeAttributes map[string]string, sc *v1.StorageClass, volumeAttributeKeys map[string]struct{}, useV2 bool) (*scDetails, error) {
 	// Get the parameters from the StorageClass.
 	if sc.Parameters == nil {
 		return nil, fmt.Errorf("sc %q found but has nil Parameters map", sc.Name)
 	}
 
 	// Get the file cache medium priority from the StorageClass parameters (or PV override).
-	fileCacheMediumPriorityStr := profilesutil.AttributeWithSCFallback(pv, sc, fuseFileCacheMediumPriorityKey, fuseFileCacheMediumPriorityDefaultVal)
+	defaultPriority := fuseFileCacheMediumPriorityDefaultVal
+	if useV2 {
+		defaultPriority = ""
+	}
+	fileCacheMediumPriorityStr := profilesutil.AttributeWithSCFallback(volumeAttributes, sc, fuseFileCacheMediumPriorityKey, defaultPriority)
 	fileCacheMediumPriority, err := parseFileCacheMediumPriority(fileCacheMediumPriorityStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse fuseFileCacheMediumPriority in StorageClass %q: %v", sc.Name, err)
 	}
 
 	// Get the fuse memory allocatable factor from the StorageClass parameters (or PV override).
-	fuseMemoryAllocatableFactor, err := parseFloatParameterNonNegative(pv, sc, fuseMemoryAllocatableFactorKey, fuseMemoryAllocatableFactorDefaultVal)
+	fuseMemoryAllocatableFactor, err := parseFloatParameterNonNegative(volumeAttributes, sc, fuseMemoryAllocatableFactorKey, fuseMemoryAllocatableFactorDefaultVal)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse fuse memory allocatable factor param in StorageClass %q: %v", sc.Name, err)
 	}
 
 	// Get the fuse ephemeral storage allocatable factor from the StorageClass parameters.
-	fuseEphemeralStorageAllocatableFactor, err := parseFloatParameterNonNegative(pv, sc, fuseEphemeralStorageAllocatableFactorKey, fuseEphemeralStorageAllocatableFactorDefaultVal)
+	fuseEphemeralStorageAllocatableFactor, err := parseFloatParameterNonNegative(volumeAttributes, sc, fuseEphemeralStorageAllocatableFactorKey, fuseEphemeralStorageAllocatableFactorDefaultVal)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse fuse ephemeral storage allocatable factor param in StorageClass %q: %v", sc.Name, err)
 	}
 
 	// Parse volume attributes from the StorageClass parameters. Only select from keys recognized by the CSI Driver as volume attributes.
-	volumeAttributes := selectFromMapIfKeysMatch(sc.Parameters, volumeAttributeKeys)
+	scVolumeAttributes := selectFromMapIfKeysMatch(sc.Parameters, volumeAttributeKeys)
 
 	return &scDetails{
 		fileCacheMediumPriority:               fileCacheMediumPriority,
 		fuseMemoryAllocatableFactor:           fuseMemoryAllocatableFactor,
 		fuseEphemeralStorageAllocatableFactor: fuseEphemeralStorageAllocatableFactor,
-		volumeAttributes:                      volumeAttributes,
+		volumeAttributes:                      scVolumeAttributes,
 		mountOptions:                          sc.MountOptions,
 	}, nil
 }

@@ -20,8 +20,8 @@ package driver
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -33,7 +33,6 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	pbSanitizer "github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
-	"golang.org/x/mod/semver"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -67,6 +66,7 @@ const (
 	VolumeContextKeyMultiNICIndex              = "multiNICIndex"
 	VolumeContextEnableCloudProfilerForSidecar = "enableCloudProfilerForSidecar"
 	VolumeContextSharedNodeMount               = "sharedMount"
+	VolumeContextKeyDisableHWGRO               = "disableHWGRO"
 	// Legacy key, kept for backward compatibility
 	//nolint:revive,stylecheck
 	VolumeContextKeyMetadataCacheTtlSeconds = "metadataCacheTtlSeconds"
@@ -89,6 +89,7 @@ const (
 	MultiNICMinVersion                     = "v1.22.2-gke.0"
 	SidecarAutoGoMemLimitMinVersion        = "v1.23.11-gke.0"
 	StorageEndpointInternalMinVersion      = "v1.23.14-gke.0"
+	SidecarGrpcByDefaultMinVersion         = "v1.26.0-gke.0"
 	FlagFileForDefaultingPath              = "flags-for-defaulting"
 	GCSFuseProfileFlag                     = "profile"
 	LocalSocketAddressArg                  = "experimental-local-socket-address"
@@ -97,14 +98,6 @@ const (
 )
 
 var (
-	managedSidecarPatternAR  = `.*/gke-release(-staging)?/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+-gke\.\d+\.*`
-	managedSidecarRegexAR    = regexp.MustCompile(managedSidecarPatternAR)
-	managedSidecarPatternGCR = `^(gke|staging-gke|master-gke)\.gcr\.io/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+-gke\.\d+.*`
-	managedSidecarRegexGCR   = regexp.MustCompile(managedSidecarPatternGCR)
-
-	strictManagedSidecarPatternAR = `^(gcr\.io|[^/]*\.gcr\.io|[^/]*-docker\.pkg\.dev)/gke-release(-staging)?(/gke-release)?/gcs-fuse-csi-driver-sidecar-mounter:v\d+\.\d+\.\d+-gke\.\d+.*`
-	strictManagedSidecarRegexAR   = regexp.MustCompile(strictManagedSidecarPatternAR)
-
 	// Regex to detect deprecated flag error messages from gcsfuse. Should match the flags using .MarkDeprecated() in https://github.com/GoogleCloudPlatform/gcsfuse/blob/master/cfg/config.go
 	deprecatedFlagPatterns = regexp.MustCompile(`Flag .*? has been deprecated`)
 	// Regex to detect invalid argument error messages from gcsfuse. Should match the flags using InvalidValueError in https://github.com/spf13/pflag/blob/b85eb9e15911a41cd7c05d955503542e9befadf4/errors.go#L116,
@@ -125,6 +118,7 @@ type requestArgs struct {
 	disableMetricsCollection      bool
 	optInHostnetworkKSA           bool
 	enableCloudProfilerForSidecar bool
+	disableHWGRO                  bool
 	multiNICIndex                 int
 }
 
@@ -253,6 +247,22 @@ var volumeAttributesToMountOptionsMapping = map[string]string{
 	VolumeContextKeyIdentityProvider:           "",
 	VolumeContextKeyDisableMetrics:             util.DisableMetricsForGKE + ":",
 	VolumeContextEnableCloudProfilerForSidecar: "",
+	VolumeContextKeyDisableHWGRO:               "",
+}
+
+// lookupVolumeAttribute looks up key in volumeContext, falling back to a case-insensitive
+// match for non-canonical keys (such as StorageClass parameters merged by profiles.BuildProfileConfig)
+// that do not match another exact key in volumeAttributesToMountOptionsMapping.
+func lookupVolumeAttribute(volumeContext map[string]string, key string) (string, bool) {
+	if val, ok := volumeContext[key]; ok {
+		return val, true
+	}
+	for k, v := range volumeContext {
+		if _, exactMappingExists := volumeAttributesToMountOptionsMapping[k]; !exactMappingExists && strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // parseVolumeAttributes parses volume attributes and convert them to gcsfuse mount options.
@@ -262,7 +272,7 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 	}
 	var args requestArgs
 	for volumeAttribute, mountOption := range volumeAttributesToMountOptionsMapping {
-		value, ok := volumeContext[volumeAttribute]
+		value, ok := lookupVolumeAttribute(volumeContext, volumeAttribute)
 		if !ok {
 			continue
 		}
@@ -291,7 +301,7 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 			mountOptionWithValue = mountOption + value
 
 		// parse bool volume attributes
-		case VolumeContextKeyFileCacheForRangeRead, VolumeContextKeySkipCSIBucketAccessCheck, VolumeContextKeyDisableMetrics, VolumeContextKeyHostNetworkPodKSA, VolumeContextEnableCloudProfilerForSidecar:
+		case VolumeContextKeyFileCacheForRangeRead, VolumeContextKeySkipCSIBucketAccessCheck, VolumeContextKeyDisableMetrics, VolumeContextKeyHostNetworkPodKSA, VolumeContextEnableCloudProfilerForSidecar, VolumeContextKeyDisableHWGRO:
 			if boolVal, err := strconv.ParseBool(value); err == nil {
 				if volumeAttribute == VolumeContextKeySkipCSIBucketAccessCheck {
 					args.skipCSIBucketAccessCheck = boolVal
@@ -307,6 +317,10 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 				}
 				if volumeAttribute == VolumeContextEnableCloudProfilerForSidecar {
 					args.enableCloudProfilerForSidecar = boolVal
+					continue
+				}
+				if volumeAttribute == VolumeContextKeyDisableHWGRO {
+					args.disableHWGRO = boolVal
 					continue
 				}
 				if volumeAttribute == VolumeContextKeyDisableMetrics {
@@ -490,6 +504,13 @@ func putExitFile(pod *corev1.Pod, targetPath string) error {
 	return nil
 }
 
+func symlinkOrInternalCode(err error) codes.Code {
+	if util.IsSymlinkError(err) {
+		return codes.PermissionDenied
+	}
+	return codes.Internal
+}
+
 func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (codes.Code, error) {
 	cs, err := getSidecarContainerStatus(isInitContainer, pod)
 	if err != nil {
@@ -503,7 +524,7 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, false)
 	if err != nil {
-		return codes.Internal, fmt.Errorf("failed to get emptyDir path: %w", err)
+		return symlinkOrInternalCode(err), fmt.Errorf("failed to get emptyDir path: %w", err)
 	}
 
 	errorFilePath := filepath.Join(emptyDirBasePath, util.ErrorFileName)
@@ -511,40 +532,21 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	errMsg, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
 	if err != nil {
-		return codes.Internal, err
+		return symlinkOrInternalCode(err), err
 	}
 
 	return extractErrorFromGcsFuseErrorFile(errMsg)
 }
 
 func extractErrorMsgFromGcsFuseErrorFile(errorFilePath string) ([]byte, error) {
-	parentDir := filepath.Dir(errorFilePath)
-
-	// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
-	// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
-	// attacks during subsequent relative operations (using unix.Openat).
-	parentFd, err := unix.Open(parentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	// Traverse every untrusted directory component below the emptyDir anchor (including
+	// ".volumes" and "<vol>") and open the error file with O_NOFOLLOW to prevent both
+	// middle-component symlink bypasses and TOCTOU symlink-swapping attacks.
+	errMsg, err := util.SafeReadFileNoFollow(errorFilePath, util.MaxEmptyDirReadBytes)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && !util.IsSymlinkError(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to open parent directory %q: %w", parentDir, err)
-	}
-	defer unix.Close(parentFd)
-
-	fd, err := unix.Openat(parentFd, filepath.Base(errorFilePath), unix.O_RDONLY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to open error file %q: %w", errorFilePath, err)
-	}
-
-	f := os.NewFile(uintptr(fd), errorFilePath)
-	defer f.Close()
-
-	errMsg, err := io.ReadAll(f)
-	if err != nil {
 		return nil, fmt.Errorf("failed to read error file %q: %w", errorFilePath, err)
 	}
 
@@ -560,7 +562,10 @@ func extractErrorFromGcsFuseErrorFile(errMsg []byte) (codes.Code, error) {
 		errMsgStr := string(errMsg)
 		code := codes.Internal
 		if strings.Contains(errMsgStr, "Incorrect Usage") ||
-			strings.Contains(errMsgStr, "unknown flag") || invalidArgumentPatterns.MatchString(errMsgStr) {
+			strings.Contains(errMsgStr, "unknown flag") ||
+			strings.Contains(errMsgStr, "invalid config") ||
+			strings.Contains(errMsgStr, "error while unmarshalling config") ||
+			invalidArgumentPatterns.MatchString(errMsgStr) {
 			code = codes.InvalidArgument
 		}
 
@@ -665,61 +670,27 @@ func getSidecarContainerStatus(isInitContainer bool, pod *corev1.Pod) (*corev1.C
 	return nil, errors.New("the sidecar container was not found")
 }
 
-func isManagedSidecarImage(imageName string) bool {
-	return managedSidecarRegexAR.MatchString(imageName) || managedSidecarRegexGCR.MatchString(imageName)
-}
-
-func isStrictManagedSidecarImage(imageName string) bool {
-	return strictManagedSidecarRegexAR.MatchString(imageName) || managedSidecarRegexGCR.MatchString(imageName)
-}
-
-func (d *GCSDriver) isSidecarVersionSupportedForGivenFeature(imageName string, sidecarMinSupportedVersion string) bool {
-	if imageName == "" {
-		return false
-	}
-
-	if d.config.AssumeGoodSidecarVersion {
-		klog.V(4).Infof("Assuming good sidecar version from flag")
-		return true
-	}
-
-	// If the image is from our non-managed testgrid, just assume the sidecar version is supported
-	// since it's built off latest code in main
-	klog.V(4).Infof("Doing version check to enable managed sidecar features for sidecar image %s, need minimum supported version %s", imageName, sidecarMinSupportedVersion)
-	if strings.Contains(imageName, "prow-gob-internal-boskos") || strings.Contains(imageName, "oss-gcp-community") {
-		return true
-	}
-
-	if !isManagedSidecarImage(imageName) {
-		klog.Warningf("sidecarMinSupportedVersion check skipped since this %q is not a GKE managed image", imageName)
-		return false
-	}
-	imageVersion := strings.Split(strings.Split(imageName, ":")[1], "@")[0]
-	if semver.Compare(imageVersion, sidecarMinSupportedVersion) >= 0 {
-		klog.Infof("managed sidecar version satisfies the minimum required version %q", sidecarMinSupportedVersion)
-		return true
-	}
-	return false
-}
-
 func writeDriverFlagsFile(flagMap map[string]string, emptyDirBasePath string) error {
-	if err := os.MkdirAll(emptyDirBasePath, 0750); err != nil {
-		return fmt.Errorf("failed to create directory %q: %w", emptyDirBasePath, err)
+	anchor, relDirParts, err := util.SplitDirAtEmptyDirAnchor(emptyDirBasePath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve anchor for %q: %w", emptyDirBasePath, err)
+	}
+	if err := os.MkdirAll(anchor, 0o750); err != nil {
+		return fmt.Errorf("failed to create anchor directory %q: %w", anchor, err)
 	}
 
 	absolutePath := filepath.Join(emptyDirBasePath, FlagFileForDefaultingPath)
 	klog.V(4).Infof("Writing flags needed for gcsfuse defaulting logic to file %q: %v", absolutePath, flagMap)
 
-	// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
-	// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
-	// attacks during subsequent relative operations (using unix.Openat).
-	parentFd, err := unix.Open(emptyDirBasePath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	// Walk/create untrusted components below the trusted emptyDir anchor with O_NOFOLLOW,
+	// pinning the parent directory fd to prevent middle-component and TOCTOU symlink attacks.
+	parentFd, err := util.OpenDirNoFollow(anchor, relDirParts, true, 0o750)
 	if err != nil {
 		return fmt.Errorf("failed to open parent directory %q: %w", emptyDirBasePath, err)
 	}
 	defer unix.Close(parentFd)
 
-	fd, err := unix.Openat(parentFd, FlagFileForDefaultingPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW, 0644)
+	fd, err := unix.Openat(parentFd, FlagFileForDefaultingPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to securely open defaulting-flag file: %w", err)
 	}
@@ -790,12 +761,12 @@ func (driver *GCSDriver) generateDisallowedFlagsMap(gcsFuseSidecarImage string) 
 		return disallowedFlags
 	}
 
-	shouldPassProfilesFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableGcsfuseProfilesInternal && driver.isSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseProfilesMinVersion)
+	shouldPassProfilesFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableGcsfuseProfilesInternal && util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseProfilesMinVersion, driver.config.AssumeGoodSidecarVersion)
 	if !shouldPassProfilesFlag {
 		disallowedFlags[GCSFuseProfileFlag] = true
 	}
 
-	shouldPassFileCacheMediumFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled && driver.isSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseFileCacheMediumMinVersion)
+	shouldPassFileCacheMediumFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled && util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseFileCacheMediumMinVersion, driver.config.AssumeGoodSidecarVersion)
 	if !shouldPassFileCacheMediumFlag {
 		disallowedFlags[util.FileCacheMediumConst] = true
 	}
@@ -822,4 +793,49 @@ func getInternalMountOptionValue(options []string, key string) string {
 		}
 	}
 	return ""
+}
+
+func onlyDirPrefix(mountOptions []string) string {
+	var cliSet bool
+	var cliDir, cfgDir string
+	for _, opt := range mountOptions {
+		item := strings.TrimSpace(opt)
+		if val, ok := strings.CutPrefix(item, "only-dir="); ok {
+			cliSet, cliDir = true, val
+		} else if val, ok := strings.CutPrefix(item, "only-dir:"); ok {
+			cfgDir = val
+		}
+	}
+	onlyDir := cfgDir
+	if cliSet {
+		onlyDir = cliDir
+	}
+	onlyDir = strings.TrimPrefix(path.Clean("/"+onlyDir), "/")
+	if onlyDir == "" {
+		return ""
+	}
+	return onlyDir + "/"
+}
+
+func isAnonymousAccess(mountOptions []string) bool {
+	var cliSet, cliVal bool
+	var cfgVal bool
+	for _, opt := range mountOptions {
+		item := strings.TrimSpace(opt)
+		if item == "anonymous-access" {
+			cliSet, cliVal = true, true
+		} else if val, ok := strings.CutPrefix(item, "anonymous-access="); ok {
+			if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+				cliSet, cliVal = true, b
+			}
+		} else if val, ok := strings.CutPrefix(item, "gcs-auth:anonymous-access:"); ok {
+			if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+				cfgVal = b
+			}
+		}
+	}
+	if cliSet {
+		return cliVal
+	}
+	return cfgVal
 }

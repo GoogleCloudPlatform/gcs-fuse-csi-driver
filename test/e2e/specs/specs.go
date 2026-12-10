@@ -21,8 +21,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +48,7 @@ import (
 
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	clientexec "k8s.io/client-go/util/exec"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -103,6 +107,8 @@ const (
 	SharedDynamicMountPrefix                                   = "gcsfuse-csi-shared-dynamic-mount"
 	SharedMountCloudProfilerPrefix                             = "gcsfuse-csi-shared-mount-cloud-profiler"
 	SharedMountCloudProfilerDisabledGCSFusePrefix              = "gcsfuse-csi-shared-mount-cloud-profiler-disabled-gcsfuse"
+	SharedMountProfilesPrefix                                  = "gcsfuse-csi-shared-mount-profiles"
+	SharedMountInvalidMountOptionsVolumePrefix                 = "gcsfuse-csi-shared-mount-invalid-mount-options-volume"
 
 	expectedTrainingProfileFlag   = "--profile=aiml-training"
 	expectedTrainingProfileConfig = `map\[.*profile:aiml-training.*\]`
@@ -113,6 +119,7 @@ const (
 
 	DisableAutoconfig           = "disable-autoconfig"
 	PassProfilesToSidecarPrefix = "pass-profiles-to-sidecar"
+	EnableGrpcByDefaultPrefix   = "enable-grpc-by-default"
 
 	GoogleCloudCliImage = "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
 	GolangImage         = "golang:1.22.7"
@@ -154,6 +161,20 @@ type MounterPodTemplateOptions struct {
 	Image              string
 	Volumes            []corev1.Volume
 	DNSPolicy          corev1.DNSPolicy
+}
+
+// VolumeResourceOptions customizes the PV and PVC that CreateVolumeResource creates for
+// shared-mount PreprovisionedPV volumes.
+type VolumeResourceOptions struct {
+	// VolumeHandleSuffix is appended to the PV's CSI volume handle, if non-empty.
+	VolumeHandleSuffix string
+	// StorageClassName is set on both the PV and the PVC, if non-empty. This is how a GCSFuse
+	// profile (e.g. gcsfusecsi-training) is attached to a shared-mount volume.
+	StorageClassName string
+	// PVAnnotations are set on the PV.
+	PVAnnotations map[string]string
+	// PVMountOptions are set on the PV's spec.mountOptions.
+	PVMountOptions []string
 }
 
 func CreateMounterPodTemplate(ctx context.Context, c clientset.Interface, namespace string, opts MounterPodTemplateOptions) (*corev1.PodTemplate, error) {
@@ -301,7 +322,12 @@ func NewTestPod(c clientset.Interface, ns *corev1.Namespace) *TestPod {
 				Volumes:                      make([]corev1.Volume, 0),
 				AutomountServiceAccountToken: ptr.To(false),
 				Tolerations: []corev1.Toleration{
-					{Operator: corev1.TolerationOpExists},
+					{
+						Key:      "kubernetes.io/arch",
+						Operator: corev1.TolerationOpEqual,
+						Value:    "arm64",
+						Effect:   corev1.TaintEffectNoSchedule,
+					},
 				},
 			},
 		},
@@ -480,10 +506,41 @@ func (t *TestPod) VerifyExecInPodSucceedWithFullOutput(f *framework.Framework, c
 }
 
 // VerifyExecInPodFail verifies shell cmd in target pod fail with certain exit code.
+// Uses gomega.Eventually to poll until the command fails with the expected exit code,
+// rather than execCommandInContainerWithFullOutputWithRetry which retries until the command succeeds.
 func (t *TestPod) VerifyExecInPodFail(f *framework.Framework, containerName, shExec string, exitCode int) {
-	stdout, stderr, err := execCommandInContainerWithFullOutputWithRetry(f, t.pod.Name, containerName, "/bin/sh", "-c", shExec)
-	gomega.Expect(err).Should(gomega.HaveOccurred(),
-		fmt.Sprintf("%q should fail with exit code %d, but exit without error\nstdout: %s\nstderr: %s", shExec, exitCode, stdout, stderr))
+	gomega.Eventually(func() error {
+		stdout, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, t.pod.Name, containerName, "/bin/sh", "-c", shExec)
+		if err == nil {
+			return fmt.Errorf("%q should fail with exit code %d, but exit without error\nstdout: %s\nstderr: %s", shExec, exitCode, stdout, stderr)
+		}
+		var exitErr clientexec.CodeExitError
+		if !errors.As(err, &exitErr) {
+			return fmt.Errorf("%q should fail with exit code %d, but failed with non-exit error %w\nstdout: %s\nstderr: %s", shExec, exitCode, err, stdout, stderr)
+		}
+		if exitErr.ExitStatus() != exitCode {
+			return fmt.Errorf("%q should fail with exit code %d, but failed with exit code %d\nstdout: %s\nstderr: %s", shExec, exitCode, exitErr.ExitStatus(), stdout, stderr)
+		}
+		return nil
+	}, "2m", "5s").Should(gomega.Succeed())
+}
+
+// VerifyExecInPodFailWithMessage verifies that shExec fails in the target pod AND that the failure
+// carries expectedMsg. Unlike VerifyExecInPodFail, which only checks that some error occurred, this
+// rejects a failure for an unrelated reason (a missing binary, an unresolvable user, a konnectivity
+// blip) masquerading as the denial under test.
+//
+// The retrying exec helper is deliberately not used here: it retries until success, so every
+// expected-failure command would burn its full backoff (~8.5m) before returning. A short Eventually
+// still absorbs transient exec errors, which are distinguishable because they lack expectedMsg.
+func (t *TestPod) VerifyExecInPodFailWithMessage(f *framework.Framework, containerName, shExec, expectedMsg string) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		stdout, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, t.pod.Name, containerName, "/bin/sh", "-c", shExec)
+		g.Expect(err).To(gomega.HaveOccurred(),
+			fmt.Sprintf("%q should have failed with %q, but it succeeded\nstdout: %s\nstderr: %s", shExec, expectedMsg, stdout, stderr))
+		g.Expect(stdout+stderr).To(gomega.ContainSubstring(expectedMsg),
+			fmt.Sprintf("%q failed, but not with the expected message %q\nstdout: %s\nstderr: %s", shExec, expectedMsg, stdout, stderr))
+	}, "1m", "5s").Should(gomega.Succeed())
 }
 
 // VerifyRWMount verifies that the mount point is mounted read-write in the target pod.
@@ -510,11 +567,15 @@ func (t *TestPod) VerifyReadFile(f *framework.Framework, filePath, expectedConte
 	t.VerifyExecInPodSucceed(f, TesterContainerName, fmt.Sprintf("grep -F '%s' %s", escapedContent, filePath))
 }
 
-// execCommandInContainerWithFullOutputWithRetry executes a command in a target pod and retries with gradual back until timeout(10 min) or success.
-func execCommandInContainerWithFullOutputWithRetry(f *framework.Framework, podName, containerName string, cmd ...string) (string, string, error) {
+// ExecCommandInContainerWithFullOutputWithRetry executes a command in a target pod and retries with gradual back until timeout(10 min) or success.
+func ExecCommandInContainerWithFullOutputWithRetry(f *framework.Framework, podName, containerName string, cmd ...string) (string, string, error) {
 	return RetryWithBackoffTwoReturnValues(func() (string, string, error) {
 		return e2epod.ExecCommandInContainerWithFullOutput(f, podName, containerName, cmd...)
 	})
+}
+
+func execCommandInContainerWithFullOutputWithRetry(f *framework.Framework, podName, containerName string, cmd ...string) (string, string, error) {
+	return ExecCommandInContainerWithFullOutputWithRetry(f, podName, containerName, cmd...)
 }
 
 // Retry executes a generic operation (op) with exponential backoff.
@@ -570,18 +631,25 @@ func (t *TestPod) WaitForRunning(ctx context.Context) {
 	framework.ExpectNoError(err)
 }
 
-// FindLogsByNewLine scans the log string and returns the line
-// containing the given logToFind.
-func (t *TestPod) FindLogsByNewLine(logToFind string) (string, error) {
-	stdout, stderr, err := t.getDriverLogs()
-	framework.ExpectNoError(err,
-		"Error accessing logs from pod %v, but failed with error message %q\nstdout: %s\nstderr: %s",
-		t.pod.Name, err, stdout, stderr)
+// FindDriverLogLineContaining scans the CSI node driver logs and returns the first line
+// containing all of the given substrings, or an empty string when no line matches.
+func (t *TestPod) FindDriverLogLineContaining(substrings ...string) (string, error) {
+	stdout, _, err := t.getDriverLogs()
+	if err != nil {
+		return "", err
+	}
 	scanner := bufio.NewScanner(strings.NewReader(stdout))
 	for scanner.Scan() {
 		line := scanner.Text()
-		// Identify the line based on the unique message part
-		if strings.Contains(line, logToFind) && strings.Contains(line, t.pod.Name) {
+		matchesAll := true
+		for _, substring := range substrings {
+			if !strings.Contains(line, substring) {
+				matchesAll = false
+
+				break
+			}
+		}
+		if matchesAll {
 			return strings.TrimSpace(line), nil
 		}
 	}
@@ -632,6 +700,34 @@ func (t *TestPod) WaitForFailedContainerError(ctx context.Context, msg string) {
 			t.client,
 			t.namespace.Name,
 			fields.Set{"reason": events.FailedToStartContainer}.AsSelector().String(),
+			msg,
+			pollTimeoutSlow); eventErr != nil {
+			framework.Logf("Error fetching event, retrying: %v", eventErr)
+			return false, nil
+		}
+		return true, nil
+	})
+	framework.ExpectNoError(err)
+}
+
+// HasSidecarStartupProbe reports whether the injected gke-gcsfuse-sidecar has a startup probe.
+func (t *TestPod) HasSidecarStartupProbe() bool {
+	for _, ic := range t.pod.Spec.InitContainers {
+		if ic.Name == webhook.GcsFuseSidecarName {
+			return ic.StartupProbe != nil
+		}
+	}
+	return false
+}
+
+// WaitForUnhealthyContainerError waits for an Unhealthy event whose message contains msg.
+func (t *TestPod) WaitForUnhealthyContainerError(ctx context.Context, msg string) {
+	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, pollTimeoutSlow, true, func(context.Context) (bool, error) {
+		if eventErr := e2eevents.WaitTimeoutForEvent(
+			ctx,
+			t.client,
+			t.namespace.Name,
+			fields.Set{"reason": events.ContainerUnhealthy}.AsSelector().String(),
 			msg,
 			pollTimeoutSlow); eventErr != nil {
 			framework.Logf("Error fetching event, retrying: %v", eventErr)
@@ -800,13 +896,19 @@ func (t *TestPod) setupVolumeMount(name, mountPath string, readOnly bool, subPat
 }
 
 // CreateVolumeResource wraps storageframework.CreateVolumeResource for E2E tests.
-// For shared-mount PreprovisionedPV, it creates the PV with an explicit name instead of
-// GenerateName, because upstream's GenerateName leaves pv.Name empty during webhook CREATE
-// admission, preventing the webhook from populating csi.storage.k8s.io/pv/name.
-func CreateVolumeResource(ctx context.Context, driver storageframework.TestDriver, config *storageframework.PerTestConfig, pattern storageframework.TestPattern, testVolumeSizeRange e2evolume.SizeRange, customVolumeHandleSuffix ...string) *storageframework.VolumeResource {
+// For shared-mount PreprovisionedPV, it creates the PV and PVC itself, customized by opts, and
+// gives the PV an explicit name instead of a GenerateName, because upstream's GenerateName
+// leaves pv.Name empty during webhook CREATE admission, preventing the webhook from populating
+// csi.storage.k8s.io/pv/name.
+func CreateVolumeResource(ctx context.Context, driver storageframework.TestDriver, config *storageframework.PerTestConfig, pattern storageframework.TestPattern, testVolumeSizeRange e2evolume.SizeRange, opts ...VolumeResourceOptions) *storageframework.VolumeResource {
 	gcsDriver, ok := driver.(*GCSFuseCSITestDriver)
 	if !ok || !gcsDriver.EnableSharedMount || pattern.VolType != storageframework.PreprovisionedPV {
 		return storageframework.CreateVolumeResource(ctx, driver, config, pattern, testVolumeSizeRange)
+	}
+
+	var opt VolumeResourceOptions
+	if len(opts) > 0 {
+		opt = opts[0]
 	}
 
 	r := &storageframework.VolumeResource{
@@ -827,11 +929,14 @@ func CreateVolumeResource(ctx context.Context, driver storageframework.TestDrive
 		framework.Failf("Failed to get PersistentVolumeSource for volume")
 	}
 
-	if len(customVolumeHandleSuffix) > 0 && customVolumeHandleSuffix[0] != "" {
+	if opt.VolumeHandleSuffix != "" {
 		if pvSource.CSI == nil || pvSource.CSI.VolumeHandle == "" {
 			framework.Failf("Failed to apply custom volume handle suffix")
 		}
-		pvSource.CSI.VolumeHandle += customVolumeHandleSuffix[0]
+		pvSource.CSI.VolumeHandle += opt.VolumeHandleSuffix
+	}
+	if pvSource.CSI != nil {
+		removeDefaultClientProtocol(pvSource.CSI.VolumeAttributes, opt.PVMountOptions)
 	}
 
 	pvName := fmt.Sprintf("gcsfuse-shared-pv-%s", rand.String(8))
@@ -851,7 +956,6 @@ func CreateVolumeResource(ctx context.Context, driver storageframework.TestDrive
 		}
 	}()
 
-	// 1. Create PVC
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pvcName,
@@ -867,21 +971,18 @@ func CreateVolumeResource(ctx context.Context, driver storageframework.TestDrive
 					corev1.ResourceStorage: resource.MustParse("2Gi"),
 				},
 			},
-			StorageClassName: ptr.To(""),
+			StorageClassName: ptr.To(opt.StorageClassName),
+			VolumeName:       pvName,
 		},
 	}
 	if pattern.VolMode != "" {
 		pvc.Spec.VolumeMode = &pattern.VolMode
 	}
 
-	var err error
-	r.Pvc, err = cs.CoreV1().PersistentVolumeClaims(f.Namespace.Name).Create(ctx, pvc, metav1.CreateOptions{})
-	framework.ExpectNoError(err, "failed to create PVC %s", pvcName)
-
-	// 2. Create PV with explicit Name (not GenerateName)
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: pvName,
+			Name:        pvName,
+			Annotations: opt.PVAnnotations,
 		},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity: corev1.ResourceList{
@@ -892,12 +993,12 @@ func CreateVolumeResource(ctx context.Context, driver storageframework.TestDrive
 			ClaimRef: &corev1.ObjectReference{
 				Kind:       "PersistentVolumeClaim",
 				APIVersion: "v1",
-				Name:       r.Pvc.Name,
-				Namespace:  r.Pvc.Namespace,
-				UID:        r.Pvc.UID,
+				Name:       pvcName,
+				Namespace:  f.Namespace.Name,
 			},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
-			StorageClassName:              "",
+			StorageClassName:              opt.StorageClassName,
+			MountOptions:                  opt.PVMountOptions,
 			NodeAffinity:                  volumeNodeAffinity,
 		},
 	}
@@ -905,8 +1006,14 @@ func CreateVolumeResource(ctx context.Context, driver storageframework.TestDrive
 		pv.Spec.VolumeMode = &pattern.VolMode
 	}
 
+	// 1. Create the PV, before the PVC that names it, so the PVC binds immediately.
+	var err error
 	r.Pv, err = cs.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{})
 	framework.ExpectNoError(err, "failed to create PV %s", pvName)
+
+	// 2. Create PVC
+	r.Pvc, err = cs.CoreV1().PersistentVolumeClaims(f.Namespace.Name).Create(ctx, pvc, metav1.CreateOptions{})
+	framework.ExpectNoError(err, "failed to create PVC %s", pvcName)
 
 	// 3. Wait for PV and PVC to be Bound
 	err = e2epv.WaitOnPVandPVC(ctx, cs, f.Timeouts, f.Namespace.Name, r.Pv, r.Pvc)
@@ -960,6 +1067,18 @@ func (t *TestPod) ensureMounterPodTemplateAnnotation(volumeResource *storagefram
 	framework.ExpectNoError(err, "failed to update PVC with mounter pod template annotation")
 }
 
+// removeDefaultClientProtocol removes the default client-protocol=<value> that CreateVolume sets
+// in the volume attributes when the test's mountOptions set their own client protocol (as
+// client-protocol=<value> or gcs-connection:client-protocol:<value>), so the test's protocol is used.
+func removeDefaultClientProtocol(attributes map[string]string, mountOptions []string) {
+	if !strings.Contains(strings.Join(mountOptions, ","), "client-protocol") {
+		return
+	}
+	options := strings.Split(attributes["mountOptions"], ",")
+	options = slices.DeleteFunc(options, func(o string) bool { return strings.HasPrefix(o, "client-protocol=") })
+	attributes["mountOptions"] = strings.Join(options, ",")
+}
+
 func (t *TestPod) setupVolume(volumeResource *storageframework.VolumeResource, name string, readOnly bool, mountOptions ...string) {
 	volume := corev1.Volume{
 		Name: name,
@@ -977,6 +1096,7 @@ func (t *TestPod) setupVolume(volumeResource *storageframework.VolumeResource, n
 		if volumeResource.VolSource.CSI != nil {
 			volume.VolumeSource.CSI.ReadOnly = &readOnly
 			if len(mountOptions) > 0 {
+				removeDefaultClientProtocol(volume.VolumeSource.CSI.VolumeAttributes, mountOptions)
 				volume.VolumeSource.CSI.VolumeAttributes["mountOptions"] += "," + strings.Join(mountOptions, ",")
 			}
 		}
@@ -1002,6 +1122,7 @@ func (t *TestPod) SetupVolumeWithHostNetworkKSAOptIn(volumeResource *storagefram
 			volume.VolumeSource.CSI.VolumeAttributes["hostNetworkPodKSA"] = "true"
 			volume.VolumeSource.CSI.ReadOnly = &readOnly
 			if len(mountOptions) > 0 {
+				removeDefaultClientProtocol(volume.VolumeSource.CSI.VolumeAttributes, mountOptions)
 				volume.VolumeSource.CSI.VolumeAttributes["mountOptions"] += "," + strings.Join(mountOptions, ",")
 			}
 		}
@@ -1049,21 +1170,43 @@ func (t *TestPod) GetMachineType(ctx context.Context) (string, error) {
 	return node.ObjectMeta.Labels["node.kubernetes.io/instance-type"], nil
 }
 
-func (t *TestPod) GetCSIDriverNodePodIP(ctx context.Context) string {
-	node := t.GetNode()
-	daemonSetLabelSelector := "k8s-app=gcs-fuse-csi-driver"
-
+func (t *TestPod) getCSIDriverNodePod(ctx context.Context) corev1.Pod {
 	pods, err := t.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-		FieldSelector: "spec.nodeName=" + node,
-		LabelSelector: daemonSetLabelSelector,
+		FieldSelector: "spec.nodeName=" + t.GetNode(),
+		LabelSelector: "k8s-app=gcs-fuse-csi-driver",
 	})
 	framework.ExpectNoError(err)
 	gomega.Expect(pods.Items).To(gomega.HaveLen(1))
 
-	pod := pods.Items[0]
+	return pods.Items[0]
+}
+
+func (t *TestPod) GetCSIDriverNodePodIP(ctx context.Context) string {
+	pod := t.getCSIDriverNodePod(ctx)
 	gomega.Expect(pod.Status).ToNot(gomega.BeNil())
 
 	return pod.Status.PodIP
+}
+
+func (t *TestPod) IsCSIDriverVolumeMetricsSchemaEnabled(ctx context.Context) bool {
+	pod := t.getCSIDriverNodePod(ctx)
+	for _, container := range pod.Spec.Containers {
+		for _, arg := range container.Args {
+			trimmed := strings.TrimPrefix(arg, "-")
+			trimmed = strings.TrimPrefix(trimmed, "-")
+			if trimmed == "enable-gcsfuse-volume-metrics-schema" {
+				return true
+			}
+			if strings.HasPrefix(trimmed, "enable-gcsfuse-volume-metrics-schema=") {
+				val := strings.TrimPrefix(trimmed, "enable-gcsfuse-volume-metrics-schema=")
+				if enabled, err := strconv.ParseBool(val); err == nil {
+					return enabled
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 func (t *TestPod) SetNodeAffinity(nodeName string, sameNode bool) {
@@ -1467,10 +1610,14 @@ func WaitForWorkloadReady(ctx context.Context, c clientset.Interface, namespace 
 	err := wait.PollUntilContextTimeout(ctx, pollIntervalSlow, timeout, true,
 		func(ctx context.Context) (bool, error) {
 			replicaSetSelector, err := metav1.LabelSelectorAsSelector(selector)
-			framework.ExpectNoError(err)
+			if err != nil {
+				return false, err
+			}
 
 			podList, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: replicaSetSelector.String()})
-			framework.ExpectNoError(err)
+			if err != nil {
+				return false, err
+			}
 
 			if int32(len(podList.Items)) != replica {
 				framework.Logf("Found %d workload pods, waiting for %d", len(podList.Items), replica)

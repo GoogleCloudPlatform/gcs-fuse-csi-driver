@@ -19,6 +19,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,7 +37,7 @@ var (
 	// fuseMaxMaxPagesMu serializes concurrent updates to the host's FUSE max_pages_limit.
 	fuseMaxMaxPagesMu sync.Mutex
 	// ProcSysFsFuseMaxPagesLimitPath is the host FUSE max_pages_limit path (overridable for unit testing).
-	ProcSysFsFuseMaxPagesLimitPath = "/host-proc-sys-fs-fuse/max_pages_limit"
+	ProcSysFsFuseMaxPagesLimitPath = "/host-proc-sys-fs/fuse/max_pages_limit"
 )
 
 // FuseMaxMaxPagesUpdateSupported returns true if the host supports FUSE max_pages_limit tuning.
@@ -114,14 +115,13 @@ func validateParamValue(name ParamName, value string) error {
 // parses the configuration, and applies the parameters to the system if they differ
 // from the current values.
 func checkAndApplyKernelParams(kernelParamsFilePath string, pathForParam map[ParamName]string, logPrefix string) error {
-	// Check for file existence to avoid unnecessary parsing attempts. Use Lstat to prevent following symlinks.
-	if _, statErr := os.Lstat(kernelParamsFilePath); statErr != nil {
-		// If file is missing, wait for the next interval.
-		return nil
-	}
-
 	config, err := parseKernelParamsConfig(kernelParamsFilePath)
 	if err != nil {
+		// If the file or its parent directory does not exist yet, wait for the next interval.
+		// Never treat symlink rejections as missing files.
+		if errors.Is(err, os.ErrNotExist) && !IsSymlinkError(err) {
+			return nil
+		}
 		return fmt.Errorf("failed to parse kernel params config: %w", err)
 	}
 

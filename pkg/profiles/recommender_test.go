@@ -17,8 +17,14 @@ limitations under the License.
 package profiles
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"reflect"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -28,8 +34,10 @@ import (
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -195,6 +203,12 @@ func (b *SCConfigBuilder) WithParameter(key, value string) *SCConfigBuilder {
 	return b
 }
 
+// WithName sets the Name field.
+func (b *SCConfigBuilder) WithName(name string) *SCConfigBuilder {
+	b.config.Name = name
+	return b
+}
+
 // Build returns the final FakeSCConfig.
 func (b *SCConfigBuilder) Build() clientset.FakeSCConfig {
 	return b.config
@@ -229,22 +243,33 @@ func NewPodConfigBuilder() *PodConfigBuilder {
 	return &PodConfigBuilder{config: cfg}
 }
 
+// WithAnnotations sets the Annotations field.
+func (b *PodConfigBuilder) WithAnnotations(annotations map[string]string) *PodConfigBuilder {
+	b.config.Annotations = annotations
+	return b
+}
+
 // Build returns the final FakePodConfig.
 func (b *PodConfigBuilder) Build() clientset.FakePodConfig {
 	return b.config
 }
 
 func TestBuildProfileConfig(t *testing.T) {
+	errUnexpectedGetPV := errors.New("unexpected GetPV call")
 	tests := []struct {
-		name       string
-		targetPath string
-		pvConfig   clientset.FakePVConfig
-		scConfig   clientset.FakeSCConfig
-		nodeName   string
-		nodeConfig clientset.FakeNodeConfig
-		podConfig  clientset.FakePodConfig
-		wantErr    bool
-		wantConfig *ProfileConfig
+		name          string
+		v2Flag        bool
+		targetPath    string
+		volumeContext map[string]string
+		isEphemeral   bool
+		getPVErr      error
+		pvConfig      clientset.FakePVConfig
+		scConfig      clientset.FakeSCConfig
+		nodeName      string
+		nodeConfig    clientset.FakeNodeConfig
+		podConfig     clientset.FakePodConfig
+		wantErr       bool
+		wantConfig    *ProfileConfig
 	}{
 		{
 			name:       "TestBuildProfileConfig - Should build config successfully",
@@ -360,6 +385,140 @@ func TestBuildProfileConfig(t *testing.T) {
 			wantConfig: nil,
 			wantErr:    false,
 		},
+		{
+			name:   "flag on, PV has no scan annotations, and Pod has profile volume count 2 - should build V2 config with count 2",
+			v2Flag: true, targetPath: testTargetPath, nodeName: "test-node",
+			pvConfig:   NewPVConfigBuilder().WithName("test-pv").WithAnnotations(nil).Build(),
+			scConfig:   NewSCConfigBuilder().WithParameters(map[string]string{}).Build(),
+			nodeConfig: NewNodeConfigBuilder().Build(),
+			podConfig:  NewPodConfigBuilder().WithAnnotations(map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "2"}).Build(),
+			wantConfig: &ProfileConfig{
+				useProfilesV2: true, pvDetails: &pvDetails{name: "test-pv"},
+				scDetails: &scDetails{
+					fileCacheMediumPriority: map[string][]string{}, fuseMemoryAllocatableFactor: 0.7, fuseEphemeralStorageAllocatableFactor: 0.85,
+					volumeAttributes: map[string]string{}, mountOptions: testSCConfig.MountOptions,
+				},
+				nodeDetails: &nodeDetails{
+					name: "test-node", nodeType: "general_purpose",
+					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
+				},
+				podDetails: &podDetails{
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 2,
+					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+				},
+			},
+		},
+		{
+			name:   "flag on with storageClassName and PV overrides in VolumeContext - should build V2 config without GetPV",
+			v2Flag: true, targetPath: testTargetPath, nodeName: "test-node", getPVErr: errUnexpectedGetPV,
+			volumeContext: map[string]string{
+				webhook.GcsfuseStorageClassNameVolumeAttribute: "test-sc",
+				fuseFileCacheMediumPriorityKey:                 "gpu:lssd",
+				fuseMemoryAllocatableFactorKey:                 "0.5",
+				fuseEphemeralStorageAllocatableFactorKey:       "0.4",
+			},
+			scConfig:   NewSCConfigBuilder().WithName("test-sc").Build(),
+			nodeConfig: NewNodeConfigBuilder().Build(),
+			podConfig:  NewPodConfigBuilder().Build(),
+			wantConfig: &ProfileConfig{
+				useProfilesV2: true, pvDetails: &pvDetails{name: "test-pv"},
+				scDetails: &scDetails{
+					fileCacheMediumPriority: map[string][]string{"gpu": {"lssd"}}, fuseMemoryAllocatableFactor: 0.5, fuseEphemeralStorageAllocatableFactor: 0.4,
+					volumeAttributes: map[string]string{
+						"mountOptions":                   "1",
+						"fileCacheCapacity":              "2",
+						"fileCacheForRangeRead":          "3",
+						"metadataStatCacheCapacity":      "4",
+						"metadataCacheTTLSeconds":        "5",
+						"gcsfuseLoggingSeverity":         "6",
+						"skipCSIBucketAccessCheck":       "7",
+						"hostNetworkPodKSA":              "8",
+						"identityProvider":               "9",
+						"disableMetrics":                 "10",
+						"identityPool":                   "11",
+						"enableCloudProfilerForSidecar":  "12",
+						"gcsfuseMetadataPrefetchOnMount": "13",
+					},
+					mountOptions: testSCConfig.MountOptions,
+				},
+				nodeDetails: &nodeDetails{
+					name: "test-node", nodeType: "general_purpose",
+					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
+				},
+				podDetails: &podDetails{
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 1,
+					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+				},
+			},
+		},
+		{
+			name:   "flag on with whitespace storageClassName in VolumeContext - should fall back to GetPV",
+			v2Flag: true, targetPath: testTargetPath, nodeName: "test-node",
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "   "},
+			pvConfig:      NewPVConfigBuilder().WithName("test-pv").WithSCName("test-sc").WithAnnotations(nil).Build(),
+			scConfig:      NewSCConfigBuilder().WithName("test-sc").WithParameters(map[string]string{}).Build(),
+			nodeConfig:    NewNodeConfigBuilder().Build(),
+			podConfig:     NewPodConfigBuilder().Build(),
+			wantConfig: &ProfileConfig{
+				useProfilesV2: true, pvDetails: &pvDetails{name: "test-pv"},
+				scDetails: &scDetails{
+					fileCacheMediumPriority: map[string][]string{}, fuseMemoryAllocatableFactor: 0.7, fuseEphemeralStorageAllocatableFactor: 0.85,
+					volumeAttributes: map[string]string{}, mountOptions: testSCConfig.MountOptions,
+				},
+				nodeDetails: &nodeDetails{
+					name: "test-node", nodeType: "general_purpose",
+					nodeAllocatables: &parsedResourceList{memoryBytes: 2 * 1024 * 1024 * 1024, ephemeralStorageBytes: 20 * 1024 * 1024 * 1024},
+				},
+				podDetails: &podDetails{
+					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName, profileVolumeCount: 1,
+					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+				},
+			},
+		},
+		{
+			name:          "flag on with non-profile storageClassName in VolumeContext - should return nil without GetPV",
+			v2Flag:        true,
+			targetPath:    testTargetPath,
+			getPVErr:      errUnexpectedGetPV,
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "non-profile-sc"},
+			scConfig:      clientset.FakeSCConfig{Name: "non-profile-sc"},
+			nodeConfig:    NewNodeConfigBuilder().Build(),
+			podConfig:     NewPodConfigBuilder().Build(),
+			wantConfig:    nil,
+		},
+		{
+			name:          "flag on with ephemeral volume and storageClassName in VolumeContext - should return nil without GetPV",
+			v2Flag:        true,
+			targetPath:    testTargetPath,
+			isEphemeral:   true,
+			getPVErr:      errUnexpectedGetPV,
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "test-sc"},
+			scConfig:      NewSCConfigBuilder().WithName("test-sc").Build(),
+			nodeConfig:    NewNodeConfigBuilder().Build(),
+			podConfig:     NewPodConfigBuilder().Build(),
+			wantConfig:    nil,
+		},
+		{
+			name:        "flag on with ephemeral volume without storageClassName - should return nil without GetPV",
+			v2Flag:      true,
+			targetPath:  testTargetPath,
+			isEphemeral: true,
+			getPVErr:    errUnexpectedGetPV,
+			scConfig:    NewSCConfigBuilder().WithName("test-sc").Build(),
+			nodeConfig:  NewNodeConfigBuilder().Build(),
+			podConfig:   NewPodConfigBuilder().Build(),
+			wantConfig:  nil,
+		},
+		{
+			name:          "flag off with storageClassName in VolumeContext and missing PV - should ignore VolumeContext and return nil",
+			targetPath:    testTargetPath,
+			getPVErr:      apierrors.NewNotFound(corev1.Resource("persistentvolumes"), "test-pv"),
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "test-sc"},
+			scConfig:      NewSCConfigBuilder().WithName("test-sc").Build(),
+			nodeConfig:    NewNodeConfigBuilder().Build(),
+			podConfig:     NewPodConfigBuilder().Build(),
+			wantConfig:    nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -384,6 +543,8 @@ func TestBuildProfileConfig(t *testing.T) {
 				pod, _ = fakeClient.GetPod("default", "test-pod")
 			}
 
+			fakeClient.GetPVErr = tt.getPVErr
+
 			got, err := BuildProfileConfig(&BuildProfileConfigParams{
 				TargetPath:          tt.targetPath,
 				Clientset:           fakeClient,
@@ -391,6 +552,9 @@ func TestBuildProfileConfig(t *testing.T) {
 				NodeName:            tt.nodeName,
 				ContainerName:       webhook.GcsFuseSidecarName,
 				Pod:                 pod,
+				EnableProfilesV2:    tt.v2Flag,
+				VolumeContext:       tt.volumeContext,
+				IsEphemeral:         tt.isEphemeral,
 			})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("BuildProfileConfig() error = %v, wantErr %v", err, tt.wantErr)
@@ -626,11 +790,12 @@ func TestBuildSCDetails(t *testing.T) {
 	defaultMountOptions := defaultSC.MountOptions
 
 	tests := []struct {
-		name    string
-		sc      *storagev1.StorageClass
-		pv      *corev1.PersistentVolume
-		want    *scDetails
-		wantErr bool
+		name             string
+		sc               *storagev1.StorageClass
+		volumeAttributes map[string]string
+		useV2            bool
+		want             *scDetails
+		wantErr          bool
 	}{
 		{
 			name: "TestBuildSCDetails - Valid StorageClass",
@@ -758,19 +923,10 @@ func TestBuildSCDetails(t *testing.T) {
 					Build().Parameters,
 				MountOptions: defaultMountOptions,
 			},
-			pv: &corev1.PersistentVolume{
-				Spec: corev1.PersistentVolumeSpec{
-					PersistentVolumeSource: corev1.PersistentVolumeSource{
-						CSI: &corev1.CSIPersistentVolumeSource{
-							Driver: "csi.storage.gke.io",
-							VolumeAttributes: map[string]string{
-								"fuseMemoryAllocatableFactor":           "0.2",
-								"fuseEphemeralStorageAllocatableFactor": "0.3",
-								"fuseFileCacheMediumPriority":           "general_purpose:ram,gpu:ram,tpu:ram",
-							},
-						},
-					},
-				},
+			volumeAttributes: map[string]string{
+				"fuseMemoryAllocatableFactor":           "0.2",
+				"fuseEphemeralStorageAllocatableFactor": "0.3",
+				"fuseFileCacheMediumPriority":           "general_purpose:ram,gpu:ram,tpu:ram",
 			},
 			want: &scDetails{
 				fileCacheMediumPriority: map[string][]string{
@@ -874,11 +1030,62 @@ func TestBuildSCDetails(t *testing.T) {
 				mountOptions: defaultMountOptions,
 			},
 		},
+		{
+			name:  "TestBuildSCDetails - V2 missing fuseFileCacheMediumPriority - Should return empty priority map",
+			useV2: true,
+			sc: &storagev1.StorageClass{
+				ObjectMeta:   metav1.ObjectMeta{Name: "v2-sc", Labels: map[string]string{"gke-gcsfuse/profile": "true"}},
+				Parameters:   map[string]string{"skipCSIBucketAccessCheck": "true"},
+				MountOptions: defaultMountOptions,
+			},
+			want: &scDetails{
+				fileCacheMediumPriority:               map[string][]string{},
+				fuseMemoryAllocatableFactor:           0.7,
+				fuseEphemeralStorageAllocatableFactor: 0.85,
+				volumeAttributes:                      map[string]string{"skipCSIBucketAccessCheck": "true"},
+				mountOptions:                          defaultMountOptions,
+			},
+		},
+		{
+			name:  "TestBuildSCDetails - V2 volumeAttributes override conflicting SC parameters",
+			useV2: true,
+			volumeAttributes: map[string]string{
+				"fuseMemoryAllocatableFactor":           "0.2",
+				"fuseEphemeralStorageAllocatableFactor": "0.3",
+				"fuseFileCacheMediumPriority":           "gpu:lssd",
+			},
+			sc: &storagev1.StorageClass{
+				ObjectMeta:   metav1.ObjectMeta{Name: "v2-sc", Labels: map[string]string{"gke-gcsfuse/profile": "true"}},
+				Parameters:   defaultParams,
+				MountOptions: defaultMountOptions,
+			},
+			want: &scDetails{
+				fileCacheMediumPriority:               map[string][]string{"gpu": {"lssd"}},
+				fuseMemoryAllocatableFactor:           0.2,
+				fuseEphemeralStorageAllocatableFactor: 0.3,
+				volumeAttributes: map[string]string{
+					"mountOptions":                   "1",
+					"fileCacheCapacity":              "2",
+					"fileCacheForRangeRead":          "3",
+					"metadataStatCacheCapacity":      "4",
+					"metadataCacheTTLSeconds":        "5",
+					"gcsfuseLoggingSeverity":         "6",
+					"skipCSIBucketAccessCheck":       "7",
+					"hostNetworkPodKSA":              "8",
+					"identityProvider":               "9",
+					"disableMetrics":                 "10",
+					"identityPool":                   "11",
+					"enableCloudProfilerForSidecar":  "12",
+					"gcsfuseMetadataPrefetchOnMount": "13",
+				},
+				mountOptions: defaultMountOptions,
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := buildSCDetails(tt.pv, tt.sc, csiDriverVolumeAttributeKeys)
+			got, err := buildSCDetails(tt.volumeAttributes, tt.sc, csiDriverVolumeAttributeKeys, tt.useV2)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("buildSCDetails() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -1797,6 +2004,17 @@ func TestRecommendFileCacheSizeAndMedium(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:              "Profiles V2 Unknown Node Type - Should disable file cache without error",
+			cacheRequirements: &cacheRequirements{fileCacheBytes: fileCacheReq},
+			config: &ProfileConfig{
+				useProfilesV2: true,
+				nodeDetails:   &nodeDetails{nodeType: "unknown"},
+				scDetails:     &scDetails{fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumLSSD}}},
+			},
+			wantSize:   0,
+			wantMedium: "",
+		},
+		{
 			name:              "Unknown Medium in Priority - Should error",
 			cacheRequirements: &cacheRequirements{fileCacheBytes: fileCacheReq},
 			config: &ProfileConfig{
@@ -1836,12 +2054,29 @@ func TestRecommendCacheConfigs(t *testing.T) {
 	defaultSC := &scDetails{fuseMemoryAllocatableFactor: 1.0, fuseEphemeralStorageAllocatableFactor: 1.0}
 	defaultPod := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, name: "test-pod"}
 	defaultNode := &nodeDetails{nodeType: "general_purpose", name: "test-node"}
+	newV2Config := func(locType string, edit func(*ProfileConfig)) *ProfileConfig {
+		c := &ProfileConfig{
+			useProfilesV2: true, pvDetails: &pvDetails{name: "test-pv", locationType: locType},
+			scDetails: &scDetails{fuseMemoryAllocatableFactor: 1.0, fuseEphemeralStorageAllocatableFactor: 1.0, fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumLSSD}}},
+			nodeDetails: &nodeDetails{
+				nodeType: nodeTypeGPU, nodeAllocatables: &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
+				hasLocalSSDEphemeralStorageAnnotation: true, name: "test-gpu-lssd-node",
+			},
+			podDetails: &podDetails{containerLimits: &parsedResourceList{}, name: "test-pod", profileVolumeCount: 1},
+		}
+		if edit != nil {
+			edit(c)
+		}
+		return c
+	}
 
 	tests := []struct {
-		name    string
-		config  *ProfileConfig
-		want    *recommendation
-		wantErr bool
+		name         string
+		config       *ProfileConfig
+		mountOptions []string
+		want         *recommendation
+		wantNeedsLoc bool
+		wantErr      bool
 	}{
 		{
 			name: "Sufficient budget for all caches (GPU, RAM) - Should recommend RAM",
@@ -2059,11 +2294,36 @@ func TestRecommendCacheConfigs(t *testing.T) {
 			config:  &ProfileConfig{pvDetails: defaultPV, scDetails: defaultSC, nodeDetails: defaultNode, podDetails: nil},
 			wantErr: true,
 		},
+		{name: "profiles V2 GPU with local SSD and regional bucket - should recommend lssd file cache", config: newV2Config("region", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: 200 * mib, fileCacheMedium: util.MediumLSSD}},
+		{name: "profiles V2 with 2 profile volumes - should halve stat cache budget", config: newV2Config("region", func(c *ProfileConfig) { c.podDetails.profileVolumeCount = 2 }), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 50 * mib, fileCacheBytes: 200 * mib, fileCacheMedium: util.MediumLSSD}},
+		{name: "profiles V2 CPU node - should disable file cache", config: newV2Config("", func(c *ProfileConfig) { c.nodeDetails.nodeType = nodeTypeGeneralPurpose }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 GPU without local SSD - should disable file cache", config: newV2Config("region", func(c *ProfileConfig) { c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 GPU with local SSD and zonal bucket - should disable file cache", config: newV2Config("zone", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 GPU with local SSD and unknown location type - should disable file cache", config: newV2Config("", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 priority with only ram - should disable file cache", config: newV2Config("", func(c *ProfileConfig) {
+			c.scDetails.fileCacheMediumPriority[nodeTypeGPU] = []string{util.MediumRAM}
+			c.nodeDetails.nodeAllocatables.memoryBytes = 200 * mib
+		}), want: &recommendation{metadataStatCacheBytes: 200 * mib}},
+		{name: "profiles V2 GPU with file cache size override - should skip location lookup and honor override", config: newV2Config("zone", nil), mountOptions: []string{"file-cache:max-size-mb:100"}, want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: 100 * mib}},
+		{name: "profiles V2 GPU with custom cache volume - should skip location lookup and honor custom volume", config: newV2Config("zone", func(c *ProfileConfig) {
+			c.podDetails.labels = map[string]string{webhook.GcsfuseCacheCreatedByUserLabel: util.TrueStr}
+		}), want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: -1}},
+		{name: "profiles V2 GPU with zero ephemeral storage factor and zero volume count - should skip location lookup and disable file cache", config: newV2Config("region", func(c *ProfileConfig) {
+			c.scDetails.fuseEphemeralStorageAllocatableFactor = 0
+			c.podDetails.profileVolumeCount = 0
+		}), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 TPU with lssd priority - should skip location lookup and disable file cache", config: newV2Config("region", func(c *ProfileConfig) {
+			c.nodeDetails.nodeType = nodeTypeTPU
+			c.scDetails.fileCacheMediumPriority[nodeTypeTPU] = []string{util.MediumLSSD}
+		}), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := recommendCacheConfigs([]string{}, tt.config)
+			if got := tt.config.NeedsBucketLocationType(tt.mountOptions); got != tt.wantNeedsLoc {
+				t.Errorf("NeedsBucketLocationType() = %v, want %v", got, tt.wantNeedsLoc)
+			}
+			got, err := recommendCacheConfigs(tt.mountOptions, tt.config)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("recommendCacheConfigs() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -2815,6 +3075,386 @@ func TestMergeMapsOnMissingKeys(t *testing.T) {
 				if diff := cmp.Diff(dstOriginal, tc.dst); diff != "" {
 					t.Errorf("mergeMapsOnMissingKeys(%v, %v) unexpectedly modified dst in place:\n%s", tc.src, dstOriginal, diff)
 				}
+			}
+		})
+	}
+}
+
+func TestParseProfileVolumeCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        int
+	}{
+		{name: "unset annotation - should return 1", want: 1},
+		{name: "valid positive count - should return parsed count", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: " 3 "}, want: 3},
+		{name: "zero count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "0"}, want: 1},
+		{name: "negative count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "-2"}, want: 1},
+		{name: "invalid non-numeric count - should return 1", annotations: map[string]string{webhook.GcsfuseProfileVolumeCountAnnotation: "abc"}, want: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test-ns", Name: "test-pod", Annotations: tc.annotations}}
+			if got := parseProfileVolumeCount(pod); got != tc.want {
+				t.Errorf("parseProfileVolumeCount() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetBucketLocationType(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *ProfileConfig
+		loc    string
+		want   string
+	}{
+		{name: "nil config - should be a no-op", loc: "region"},
+		{name: "nil pvDetails - should be a no-op", config: &ProfileConfig{}, loc: "region"},
+		{name: "valid config - should update locationType", config: &ProfileConfig{pvDetails: &pvDetails{}}, loc: "region", want: "region"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.config.SetBucketLocationType(tc.loc)
+			if tc.config != nil && tc.config.pvDetails != nil && tc.config.pvDetails.locationType != tc.want {
+				t.Errorf("locationType = %q, want %q", tc.config.pvDetails.locationType, tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeSCMountOptionsOnMissingKeys(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		config   *ProfileConfig
+		userOpts []string
+		want     []string
+	}{
+		{name: "nil config - should return user options", userOpts: []string{"only-dir=a"}, want: []string{"only-dir=a"}},
+		{name: "nil scDetails - should return user options", config: &ProfileConfig{}, userOpts: []string{"only-dir=a"}, want: []string{"only-dir=a"}},
+		{
+			name:     "valid SC options - should merge missing keys without overriding user options",
+			config:   &ProfileConfig{scDetails: &scDetails{mountOptions: []string{"only-dir=sc-dir", "anonymous-access"}}},
+			userOpts: []string{"only-dir=user-dir"},
+			want:     []string{"only-dir=user-dir", "anonymous-access"},
+		},
+		{
+			name:     "invalid user option - should fall back to user options",
+			config:   &ProfileConfig{scDetails: &scDetails{mountOptions: []string{"anonymous-access"}}},
+			userOpts: []string{"=invalid"},
+			want:     []string{"=invalid"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.config.MergeSCMountOptionsOnMissingKeys(tc.userOpts)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("MergeSCMountOptionsOnMissingKeys() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestMarshalRecommendationLog(t *testing.T) {
+	t.Parallel()
+
+	v1ScanKeys := []string{
+		"bucketTotalObjects",
+		"bucketTotalDataSizeBytes",
+		"bucketHNSEnabled",
+		"requiredFileCacheBytes",
+		"requiredMetadataStatCacheBytes",
+	}
+
+	tests := []struct {
+		name            string
+		useV2           bool
+		lssdVolumeCount *int
+		wantPresent     []string
+		wantAbsent      []string
+	}{
+		{
+			name:        "V1 keeps bucket scan fields and omits profileVolumeCount",
+			useV2:       false,
+			wantPresent: append([]string{"bucketLocationType"}, v1ScanKeys...),
+			wantAbsent:  []string{"profileVolumeCount", "lssdVolumeCount"},
+		},
+		{
+			name:        "V2 omits bucket scan fields and includes profileVolumeCount",
+			useV2:       true,
+			wantPresent: []string{"bucketLocationType", "profileVolumeCount"},
+			wantAbsent:  append([]string{"lssdVolumeCount"}, v1ScanKeys...),
+		},
+		{
+			name:            "V2 LSSD includes lssdVolumeCount",
+			useV2:           true,
+			lssdVolumeCount: ptr.To(2),
+			wantPresent:     []string{"bucketLocationType", "profileVolumeCount", "lssdVolumeCount"},
+			wantAbsent:      v1ScanKeys,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ProfileConfig{
+				useProfilesV2: tc.useV2,
+				pvDetails:     &pvDetails{name: "test-pv", locationType: "region"},
+				nodeDetails: &nodeDetails{
+					name:             "test-node",
+					nodeType:         nodeTypeGPU,
+					nodeAllocatables: &parsedResourceList{},
+				},
+				podDetails: &podDetails{
+					name:               "test-pod",
+					namespace:          "test-ns",
+					profileVolumeCount: 2,
+					lssdVolumeCount:    tc.lssdVolumeCount,
+					containerLimits:    &parsedResourceList{},
+				},
+			}
+			raw, err := marshalRecommendationLog(cfg, &recommendation{}, &cacheRequirements{}, nil, 0, 0)
+			if err != nil {
+				t.Fatalf("marshalRecommendationLog() error = %v", err)
+			}
+
+			var parsed map[string]any
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			signals, ok := parsed["inputSignals"].(map[string]any)
+			if !ok {
+				t.Fatalf("inputSignals missing or not an object: %s", raw)
+			}
+			for _, key := range tc.wantPresent {
+				if _, exists := signals[key]; !exists {
+					t.Errorf("inputSignals missing key %q in %s", key, raw)
+				}
+			}
+			for _, key := range tc.wantAbsent {
+				if _, exists := signals[key]; exists {
+					t.Errorf("inputSignals unexpectedly contains key %q in %s", key, raw)
+				}
+			}
+		})
+	}
+}
+
+func newTestLSSDProfileConfig(useV2 bool, locationType string) *ProfileConfig {
+	return &ProfileConfig{
+		useProfilesV2: useV2,
+		pvDetails:     &pvDetails{name: "test-pv", locationType: locationType, numObjects: 10, totalSizeBytes: 100 * mib},
+		scDetails: &scDetails{
+			fuseMemoryAllocatableFactor: 1.0, fuseEphemeralStorageAllocatableFactor: 1.0,
+			fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumLSSD}},
+		},
+		nodeDetails: &nodeDetails{
+			name: "test-gpu-lssd-node", nodeType: nodeTypeGPU,
+			nodeAllocatables:                      &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
+			hasLocalSSDEphemeralStorageAnnotation: true,
+		},
+		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", profileVolumeCount: 1, containerLimits: &parsedResourceList{}},
+	}
+}
+
+func TestLSSDFileCacheEnabled(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		setup             func() *ProfileConfig
+		mountOpts         []string
+		want              bool
+		wantOverrideBytes int64
+	}{
+		{name: "nil config", setup: func() *ProfileConfig { return nil }},
+		{name: "V1 GPU LSSD", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }},
+		{name: "V1 GPU LSSD with finite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 GPU LSSD regional bucket", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, want: true},
+		{name: "V2 GPU LSSD zonal bucket", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }},
+		{name: "V2 GPU LSSD with zero override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:0"}},
+		{name: "V2 GPU LSSD with finite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50"}, wantOverrideBytes: 50 * mib},
+		{name: "V2 GPU LSSD with infinite override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:-1"}, wantOverrideBytes: -1},
+		{name: "V2 GPU LSSD with RAM medium override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with RAM medium and no size override", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with RAM then LSSD medium (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache-medium=ram", "file-cache-medium=lssd"}, want: true},
+		{name: "V2 GPU LSSD with RAM then LSSD medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=ram", "file-cache-medium=lssd"}, wantOverrideBytes: 50 * mib},
+		{name: "V2 GPU LSSD with LSSD then RAM medium and size override (last wins)", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, mountOpts: []string{"file-cache:max-size-mb:50", "file-cache-medium=lssd", "file-cache-medium=ram"}},
+		{name: "V2 GPU LSSD with custom cache volume override", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.podDetails.labels = map[string]string{webhook.GcsfuseCacheCreatedByUserLabel: util.TrueStr}
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 CPU node without LSSD", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			cfg.nodeDetails.nodeType = nodeTypeGeneralPurpose
+			cfg.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}},
+		{name: "V2 LSSD cleared when re-evaluated with override", setup: func() *ProfileConfig {
+			cfg := newTestLSSDProfileConfig(true, "region")
+			_, _ = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+			return cfg
+		}, mountOpts: []string{"file-cache:max-size-mb:50"}, wantOverrideBytes: 50 * mib},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.setup()
+			if cfg != nil {
+				if _, err := cfg.MergeRecommendedMountOptionsOnMissingKeys(tc.mountOpts); err != nil {
+					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+				}
+			}
+			if got := cfg.LSSDFileCacheEnabled(); got != tc.want {
+				t.Errorf("LSSDFileCacheEnabled() = %v, want %v", got, tc.want)
+			}
+			if got := cfg.LSSDFileCacheOverrideBytes(); got != tc.wantOverrideBytes {
+				t.Errorf("LSSDFileCacheOverrideBytes() = %d, want %d", got, tc.wantOverrideBytes)
+			}
+		})
+	}
+}
+
+// captureStdout redirects os.Stdout, so callers must not use t.Parallel().
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = origStdout }()
+
+	fn()
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatalf("io.ReadAll() error = %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestSplitCacheBudgets(t *testing.T) {
+	testCases := []struct {
+		name             string
+		setup            func() *ProfileConfig
+		overrideOpts     []string
+		usage            PodCacheUsage
+		checkIdempotent  bool
+		wantDeferred     bool
+		wantOpt          string
+		wantNoMediumFlag bool
+		wantOptsExact    []string
+		wantLogCount     int
+		wantLogBytes     int64
+		wantLogMsg       string
+	}{
+		{name: "single LSSD volume - should keep full budget and log on split", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
+		{name: "two LSSD volumes - should halve budget idempotently without mutating input", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, checkIdempotent: true, wantDeferred: true, wantOpt: "file-cache:max-size-mb:100", wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
+		{name: "three LSSD volumes - should round MiB up", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 3}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:67", wantLogCount: 3, wantLogBytes: 69905066, wantLogMsg: "FileCache: 67MiB (lssd)"},
+		{name: "single LSSD volume with finite override - should subtract reserved bytes", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
+		{name: "two LSSD volumes with finite override - should subtract then split remainder", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 50 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:75", wantLogCount: 2, wantLogBytes: 75 * mib, wantLogMsg: "FileCache: 75MiB (lssd)"},
+		{name: "finite overrides equal to budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 200 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "finite overrides exceeding budget - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 250 * mib}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 1, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "remainder smaller than volume count - should disable file cache and remove medium flag", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2, LSSDReservedBytes: 200*mib - 1}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:0", wantNoMediumFlag: true, wantLogCount: 2, wantLogBytes: 0, wantLogMsg: "FileCache: 0MiB |"},
+		{name: "infinite override with finite override - should warn and split remaining budget", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 1, LSSDReservedBytes: 50 * mib, HasInfiniteLSSDOverride: true}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:150", wantLogCount: 1, wantLogBytes: 150 * mib, wantLogMsg: "FileCache: 150MiB (lssd)"},
+		{name: "non-positive count - should clamp to 1", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 0}, wantDeferred: true, wantOpt: "file-cache:max-size-mb:200", wantLogCount: 1, wantLogBytes: 200 * mib, wantLogMsg: "FileCache: 200MiB (lssd)"},
+		{name: "missing file-cache option - should leave options unchanged and log", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "region") }, overrideOpts: []string{"implicit-dirs"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantDeferred: true, wantOptsExact: []string{"implicit-dirs"}, wantLogCount: 2, wantLogBytes: 100 * mib, wantLogMsg: "FileCache: 100MiB (lssd)"},
+		{name: "V2 zonal bucket - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(true, "zone") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:0"},
+		{name: "V1 LSSD - should log immediately and make split a no-op", setup: func() *ProfileConfig { return newTestLSSDProfileConfig(false, "region") }, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOpt: "file-cache:max-size-mb:100"},
+		{name: "nil config - should be a no-op", setup: func() *ProfileConfig { return nil }, overrideOpts: []string{"file-cache:max-size-mb:200"}, usage: PodCacheUsage{LSSDVolumeCount: 2}, wantOptsExact: []string{"file-cache:max-size-mb:200"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.setup()
+			var mountOpts []string
+			if cfg != nil {
+				var err error
+				mergeLog := captureStdout(t, func() {
+					mountOpts, err = cfg.MergeRecommendedMountOptionsOnMissingKeys(nil)
+				})
+				if err != nil {
+					t.Fatalf("MergeRecommendedMountOptionsOnMissingKeys() error = %v", err)
+				}
+				if tc.wantDeferred && mergeLog != "" {
+					t.Errorf("expected deferred log, got %s", mergeLog)
+				}
+				if !tc.wantDeferred && mergeLog == "" {
+					t.Errorf("expected immediate log, got empty stdout")
+				}
+			}
+			if tc.overrideOpts != nil {
+				mountOpts = tc.overrideOpts
+			}
+
+			origCopy := slices.Clone(mountOpts)
+			var got []string
+			splitLog := captureStdout(t, func() {
+				got = cfg.SplitCacheBudgets(mountOpts, tc.usage)
+			})
+			if tc.checkIdempotent {
+				var got2 []string
+				splitLog2 := captureStdout(t, func() {
+					got2 = cfg.SplitCacheBudgets(mountOpts, tc.usage)
+				})
+				if diff := cmp.Diff(got, got2); diff != "" {
+					t.Errorf("repeated SplitCacheBudgets() diff (-first +second):\n%s", diff)
+				}
+				if splitLog != splitLog2 {
+					t.Errorf("repeated SplitCacheBudgets() log mismatch:\nfirst:  %s\nsecond: %s", splitLog, splitLog2)
+				}
+			}
+
+			if diff := cmp.Diff(origCopy, mountOpts); diff != "" {
+				t.Errorf("SplitCacheBudgets mutated caller mountOptions (-orig +after):\n%s", diff)
+			}
+			if tc.wantOptsExact != nil {
+				if diff := cmp.Diff(tc.wantOptsExact, got); diff != "" {
+					t.Errorf("SplitCacheBudgets() diff (-want +got):\n%s", diff)
+				}
+			}
+			if tc.wantOpt != "" && !slices.Contains(got, tc.wantOpt) {
+				t.Errorf("expected option %q in %v", tc.wantOpt, got)
+			}
+			if tc.wantNoMediumFlag && slices.Contains(got, "file-cache-medium=lssd") {
+				t.Errorf("expected file-cache-medium=lssd to be removed in %v", got)
+			}
+
+			if tc.wantLogCount == 0 {
+				if splitLog != "" {
+					t.Errorf("expected no log from SplitCacheBudgets, got %s", splitLog)
+				}
+				return
+			}
+
+			var entry GCSFuseCSIRecommendationLog
+			if err := json.Unmarshal([]byte(splitLog), &entry); err != nil {
+				t.Fatalf("json.Unmarshal(splitLog) error = %v, raw = %q", err, splitLog)
+			}
+			if entry.InputSignals.LSSDVolumeCount == nil || *entry.InputSignals.LSSDVolumeCount != tc.wantLogCount {
+				t.Errorf("expected lssdVolumeCount %d, got %v", tc.wantLogCount, entry.InputSignals.LSSDVolumeCount)
+			}
+			if entry.InputSignals.FuseBudgetEphemeralStorageBytes != tc.wantLogBytes || entry.Decision.FileCacheBytes != tc.wantLogBytes {
+				t.Errorf("expected ephemeral budget and fileCacheBytes %d, got budget=%d cache=%d", tc.wantLogBytes, entry.InputSignals.FuseBudgetEphemeralStorageBytes, entry.Decision.FileCacheBytes)
+			}
+			if tc.wantNoMediumFlag && entry.Decision.FileCacheMedium != "" {
+				t.Errorf("expected empty fileCacheMedium when disabled, got %q", entry.Decision.FileCacheMedium)
+			}
+			if !strings.Contains(entry.Message, tc.wantLogMsg) {
+				t.Errorf("expected log message to contain %q, got %q", tc.wantLogMsg, entry.Message)
 			}
 		})
 	}

@@ -158,7 +158,24 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 	}
 	hasMetricsCardFixes := hasMetricsCardinalityFixes()
 
-	verifyMetrics := func(tPod *specs.TestPod, volumeResource *storageframework.VolumeResource, mountPath, volumeName string, expectMetrics bool) {
+	hasNewMetricsSchema := func() bool {
+		gcsfuseVersionStr := specs.GetGCSFuseVersion()
+		_, branch := utils.GCSFuseBranch(gcsfuseVersionStr)
+		if branch == utils.MasterBranchName {
+			return true
+		}
+
+		if gcsfuseVersionStr == "" {
+			return false
+		}
+
+		gcsfuseVersion := version.MustParseSemantic(gcsfuseVersionStr)
+
+		return gcsfuseVersion.AtLeast(version.MustParseSemantic(utils.MinGCSFuseNewMetricsSchemaVersion))
+	}
+	useNewMetricsSchema := hasNewMetricsSchema()
+
+	verifyMetrics := func(tPod *specs.TestPod, volumeResource *storageframework.VolumeResource, mountPath, volumeName, expectedControllerType, expectedControllerName string, expectMetrics bool) {
 		ginkgo.By("Running file operations on the volume")
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mount | grep %v | grep rw,", mountPath))
 
@@ -226,38 +243,19 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("ls -l %v/my-symlink", mountPath))
 
 		// Scrape the metrics from the sidecar's Prometheus endpoint and save them in a file.
-		ginkgo.By("Collecting Prometheus metrics from the CSI driver node server")
-		csiPodIP := tPod.GetCSIDriverNodePodIP(ctx)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("wget -O %v/metrics.prom http://%v:9920/metrics", mountPath, csiPodIP))
 		promFile := fmt.Sprintf("%v/%v/metrics.prom", l.artifactsDir, f.Namespace.Name)
-
-		//nolint:gosec
-		if err := gcsfuseDriver.DownloadGCSObject(ctx, bucketName, "metrics.prom", promFile); err != nil {
-			framework.Failf("Failed to download the Prometheus metrics data from GCS bucket %q: %v", bucketName, err)
-		}
-
-		// Parse the downloaded Prometheus metrics file into a structured format.
-		ginkgo.By("Parsing Prometheus metrics")
-		metricsFile, err := os.Open(promFile)
-		if err != nil {
-			framework.Failf("Failed to open the metrics file %q: %v", promFile, err)
-		}
-		defer metricsFile.Close()
-
-		families := map[string]*dto.MetricFamily{}
-		for mf, err := range metricspkg.ProcessMetricsDataAsStream(metricsFile) {
-			framework.ExpectNoError(err)
-			families[*mf.Name] = mf
-		}
+		families, err := scrapeGCSFuseMetrics(ctx, f, gcsfuseDriver, tPod, bucketName, mountPath, "metrics.prom", promFile)
+		framework.ExpectNoError(err)
 
 		volume := volumeName
 		if volumeResource.Pv != nil {
 			volume = volumeResource.Pv.Name
 		}
 		podName := tPod.GetPodName()
+		volumeMetricsSchemaEnabled := tPod.IsCSIDriverVolumeMetricsSchemaEnabled(ctx)
 
 		// Iterate through the expected metric names and check if they are present in the scraped metrics with correct labels.
-		getMetrics := func(metricFamily *dto.MetricFamily) []*dto.Metric {
+		getMetrics := func(metricFamily *dto.MetricFamily, useVolumeSchema bool) []*dto.Metric {
 			metricsList := []*dto.Metric{}
 			if metricFamily != nil {
 				for _, m := range metricFamily.GetMetric() {
@@ -266,11 +264,25 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 						labels[pair.GetName()] = pair.GetValue()
 					}
 
+					_, hasPodUID := labels["pod_uid"]
+					controllerType, hasControllerType := labels["k8s_controller_type"]
+					controllerName, hasControllerName := labels["k8s_controller_name"]
+					schemaLabelsValid := !hasControllerType && !hasControllerName && (hasMetricsCardFixes == (labels["pod_uid"] == "")) // cardinality fixes and pod_uid being empty should go hand in hand
+					if useVolumeSchema {
+						// When enable-gcsfuse-volume-metrics-schema is enabled, pod_uid is omitted
+						// and k8s_controller_type/k8s_controller_name are emitted with expected values alongside non-empty pod_name.
+						schemaLabelsValid = !hasPodUID &&
+							hasControllerType &&
+							hasControllerName &&
+							controllerType == expectedControllerType &&
+							controllerName == expectedControllerName
+					}
+
 					if labels["bucket_name"] == bucketName &&
 						labels["pod_name"] == podName &&
 						labels["volume_name"] == volume &&
 						labels["namespace_name"] == f.Namespace.Name &&
-						(hasMetricsCardFixes == (labels["pod_uid"] == "")) { // cardinality fixes and pod_uid being empty should go hand in hand
+						schemaLabelsValid {
 						metricsList = append(metricsList, m)
 					}
 				}
@@ -279,6 +291,13 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 		}
 
 		metricsToVerify := append([]string{}, expectedMetricNames...)
+		if useNewMetricsSchema {
+			for i, metricName := range metricsToVerify {
+				if metricName == "fs_ops_latency" {
+					metricsToVerify[i] = "fs_ops_latencies"
+				}
+			}
+		}
 		if gcsfuseDriver.ClientProtocol == "grpc" {
 			gcsfuseVersionStr := specs.GetGCSFuseVersion()
 			gcsfuseVersion := version.MustParseSemantic(gcsfuseVersionStr)
@@ -288,7 +307,20 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 		}
 
 		for _, metricName := range metricsToVerify {
-			metricsList := getMetrics(families[metricName])
+			isGrpc := strings.HasPrefix(metricName, "grpc_")
+			useVolumeSchema := volumeMetricsSchemaEnabled && !isGrpc
+			if useVolumeSchema && (metricName == "fs_ops_latency" || metricName == "fs_ops_latencies") {
+				gomega.Expect(getMetrics(families["fs_ops_latency"], false)).To(gomega.BeEmpty(), "did not expect legacy fs_ops_latency when volume metrics schema is enabled")
+				metricName = "fs_ops_latencies"
+			} else if !useVolumeSchema && metricName == "fs_ops_latencies" && families["fs_ops_latencies"] == nil {
+				metricName = "fs_ops_latency"
+			}
+			lookupName := metricName
+			if useVolumeSchema {
+				lookupName = "volume_" + metricName
+			}
+			metricFamily := families[lookupName]
+			metricsList := getMetrics(metricFamily, useVolumeSchema)
 			ginkgo.By(fmt.Sprintf("Printing full metricList %+v", metricsList))
 
 			// Skip the gcs_reader_count validation if Zonal Bucket is enabled.
@@ -339,6 +371,15 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 
 		ginkgo.By("Configuring the pod")
 		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		expectedControllerType := ""
+		expectedControllerName := ""
+		if testName == testNameSinglePodShouldEmitMetrics {
+			tPod.SetLabels(map[string]string{
+				"jobset.sigs.k8s.io/jobset-name": "test-jobset",
+			})
+			expectedControllerType = "jobset"
+			expectedControllerName = "test-jobset"
+		}
 		for i, vr := range l.volumeResourceList {
 			tPod.SetupVolume(vr, fmt.Sprintf("%v-%v", volumeName, i), fmt.Sprintf("%v/%v", mountPath, i), false)
 		}
@@ -350,9 +391,13 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 		ginkgo.By("Checking that the pod is running")
 		tPod.WaitForRunning(ctx)
 
+		if testName == testNamePodExceedsThresholdVolumesShouldNotEmitMetrics {
+			expectMetrics = tPod.IsCSIDriverVolumeMetricsSchemaEnabled(ctx)
+		}
+
 		for i, vr := range l.volumeResourceList {
 			ginkgo.By(fmt.Sprintf("Checking metrics from volume %v", i))
-			verifyMetrics(tPod, vr, fmt.Sprintf("%v/%v", mountPath, i), fmt.Sprintf("%v-%v", volumeName, i), expectMetrics)
+			verifyMetrics(tPod, vr, fmt.Sprintf("%v/%v", mountPath, i), fmt.Sprintf("%v-%v", volumeName, i), expectedControllerType, expectedControllerName, expectMetrics)
 		}
 	}
 
@@ -395,4 +440,69 @@ func (t *gcsFuseCSIMetricsTestSuite) DefineTests(driver storageframework.TestDri
 
 		gcsFuseCSIMetricsTest(testNamePodExceedsThresholdVolumesShouldNotEmitMetrics, false)
 	})
+}
+
+// scrapeGCSFuseMetrics scrapes the CSI driver node server's Prometheus endpoint from inside
+// tPod and returns the parsed metric families. The endpoint is only reachable from within
+// the cluster, so the dump is written to promFileName through the gcsfuse mount and then
+// downloaded from the bucket to promLocalPath.
+func scrapeGCSFuseMetrics(ctx context.Context, f *framework.Framework, d *specs.GCSFuseCSITestDriver, tPod *specs.TestPod, bucketName, mountPath, promFileName, promLocalPath string) (map[string]*dto.MetricFamily, error) {
+	ginkgo.By("Collecting Prometheus metrics from the CSI driver node server")
+	csiPodIP := tPod.GetCSIDriverNodePodIP(ctx)
+	cmd := fmt.Sprintf("wget -O %v/%v http://%v:9920/metrics", mountPath, promFileName, csiPodIP)
+	_, _, err := specs.ExecCommandInContainerWithFullOutputWithRetry(f, tPod.GetPodName(), specs.TesterContainerName, "/bin/sh", "-c", cmd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to wget metrics: %w", err)
+	}
+
+	//nolint:gosec
+	if err := d.DownloadGCSObject(ctx, bucketName, promFileName, promLocalPath); err != nil {
+		return nil, fmt.Errorf("failed to download Prometheus metrics data from GCS bucket %q: %w", bucketName, err)
+	}
+
+	ginkgo.By("Parsing Prometheus metrics")
+	metricsFile, err := os.Open(promLocalPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open metrics file %q: %w", promLocalPath, err)
+	}
+	defer metricsFile.Close()
+
+	families, err := metricspkg.ProcessMetricsData(metricsFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse metrics: %w", err)
+	}
+
+	return families, nil
+}
+
+// metricsForVolume returns the metrics in the family that belong to a single gcsfuse volume.
+// podName is the value expected in the pod_name label: the workload pod for sidecar-mode
+// volumes, the Mounter Pod for shared-mount volumes. expectEmptyPodUID tracks whether the
+// gcsfuse version under test has the metrics cardinality fixes, which stop emitting pod_uid.
+func metricsForVolume(metricFamily *dto.MetricFamily, bucketName, podName, volumeName, namespace string, expectEmptyPodUID bool) []*dto.Metric {
+	metricsList := []*dto.Metric{}
+	for _, m := range metricFamily.GetMetric() {
+		labels := make(map[string]string, len(m.GetLabel()))
+		for _, pair := range m.GetLabel() {
+			labels[pair.GetName()] = pair.GetValue()
+		}
+
+		_, hasPodUID := labels["pod_uid"]
+		_, hasControllerType := labels["k8s_controller_type"]
+		_, hasControllerName := labels["k8s_controller_name"]
+		// Support both the legacy k8s_pod schema (where pod_uid is present) and the
+		// k8s_gcs_fuse_volume schema (where pod_uid is omitted and controller labels are emitted).
+		schemaLabelsValid := (!hasControllerType && !hasControllerName && (expectEmptyPodUID == (labels["pod_uid"] == ""))) ||
+			(!hasPodUID && hasControllerType && hasControllerName)
+
+		if labels["bucket_name"] == bucketName &&
+			labels["pod_name"] == podName &&
+			labels["volume_name"] == volumeName &&
+			labels["namespace_name"] == namespace &&
+			schemaLabelsValid {
+			metricsList = append(metricsList, m)
+		}
+	}
+
+	return metricsList
 }

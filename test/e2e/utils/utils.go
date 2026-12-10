@@ -49,6 +49,8 @@ const (
 	MinGCSFuseMetricsCardinalityFixesVersion = "v3.7.2-gke.0" // The minimum version where we stop exporting metrics if a pod has more than 10 GCSFuse volumes
 	MinGCSFuseGrpcMetricsVersion             = "v3.8.0-gke.0"
 	MinGCSFuseFuseMaxRequestSizeVersion      = "v3.11.2-gke.0"
+	MinGCSFuseNewMetricsSchemaVersion        = "v3.13.0-gke.0"
+	MinGCSFuseEnableGrpcByDefaultVersion     = "v4.0.0-gke.0"
 
 	GcsfuseVersionVarName    = "gcsfuse-version"
 	GkeClusterVersionVarName = "gke-cluster-version"
@@ -69,7 +71,7 @@ var (
 
 	// Use release branch for corresponding gcsfuse version. This ensures we
 	// can pick up test fixes without requiring a new gcsfuse release.
-	gcsfuseReleaseBranchFormat = "v%v.%v.%v_release"
+	gcsfuseReleaseBranchFormat = "v%v.%v_release"
 	configMapBackoff           = wait.Backoff{
 		Duration: 200 * time.Millisecond,
 		Factor:   2.0,
@@ -124,7 +126,7 @@ func GCSFuseBranch(gcsfuseVersionStr string) (*version.Version, string) {
 		return nil, MasterBranchName
 	}
 
-	return v, fmt.Sprintf(gcsfuseReleaseBranchFormat, v.Major(), v.Minor(), v.Patch())
+	return v, fmt.Sprintf(gcsfuseReleaseBranchFormat, v.Major(), v.Minor())
 }
 
 type TestPackage struct {
@@ -296,6 +298,18 @@ func IsParallelDownloadsEnabled(flag string) bool {
 
 func IsFileCacheEnabled(flagStr string) bool {
 	return strings.Contains(flagStr, flagCacheDir)
+}
+
+// FlagsMatchClientProtocol reports whether a GCSFuse test config flag set should run for
+// clientProtocol. Flag sets with --client-protocol=grpc run only for grpc, and flag sets with any
+// other explicit protocol run only for non-grpc. Flag sets with no protocol, and all zonal bucket
+// runs, always run.
+func FlagsMatchClientProtocol(flagStr, clientProtocol string, enableZB bool) bool {
+	if enableZB || !strings.Contains(flagStr, "client-protocol=") {
+		return true
+	}
+
+	return strings.Contains(flagStr, "client-protocol=grpc") == (clientProtocol == "grpc")
 }
 
 func IsOnlyDirEnabled(testPackage TestPackage) bool {
@@ -482,7 +496,12 @@ func FetchGCSFuseVersion(ctx context.Context, cl clientset.Interface) (string, e
 			},
 			RestartPolicy: corev1.RestartPolicyNever,
 			Tolerations: []corev1.Toleration{
-				{Operator: corev1.TolerationOpExists},
+				{
+					Key:      "kubernetes.io/arch",
+					Operator: corev1.TolerationOpEqual,
+					Value:    "arm64",
+					Effect:   corev1.TaintEffectNoSchedule,
+				},
 			},
 		},
 	}
