@@ -1138,6 +1138,7 @@ func TestGenerateDisallowedFlagsMap(t *testing.T) {
 		expectedMap            map[string]bool
 		enableProfilesInternal bool
 		enableProfiles         bool
+		enableProfilesV2       bool
 	}{
 		{
 			name:                   "nil sidecar image results in failed map generation",
@@ -1188,11 +1189,60 @@ func TestGenerateDisallowedFlagsMap(t *testing.T) {
 			enableProfilesInternal: true,
 			enableProfiles:         true,
 		},
+		{
+			name:                   "private sidecar with profiles V1 - should disallow both flags",
+			image:                  "us-central1-docker.pkg.dev/my-project/my-repo/gcs-fuse-csi-driver-sidecar-mounter:v1.24.0-gke.0",
+			expectedMap:            map[string]bool{GCSFuseProfileFlag: true, util.FileCacheMediumConst: true},
+			enableProfilesInternal: true,
+			enableProfiles:         true,
+			enableProfilesV2:       false,
+		},
+		{
+			name:                   "private sidecar with profiles V2 - should enable both flags",
+			image:                  "us-central1-docker.pkg.dev/my-project/my-repo/gcs-fuse-csi-driver-sidecar-mounter:v1.24.0-gke.0",
+			expectedMap:            map[string]bool{},
+			enableProfilesInternal: true,
+			enableProfiles:         true,
+			enableProfilesV2:       true,
+		},
+		{
+			name:                   "private sidecar with profiles V2 and enable-gcsfuse-profiles-internal=false - should disable profile mount option only",
+			image:                  "us-central1-docker.pkg.dev/my-project/my-repo/gcs-fuse-csi-driver-sidecar-mounter:v1.24.0-gke.0",
+			expectedMap:            map[string]bool{GCSFuseProfileFlag: true},
+			enableProfilesInternal: false,
+			enableProfiles:         true,
+			enableProfilesV2:       true,
+		},
+		{
+			name:                   "private sidecar with enable-gcsfuse-profiles=false and enable-gcsfuse-profiles-v2=true - should disallow both flags",
+			image:                  "us-central1-docker.pkg.dev/my-project/my-repo/gcs-fuse-csi-driver-sidecar-mounter:v1.24.0-gke.0",
+			expectedMap:            map[string]bool{GCSFuseProfileFlag: true, util.FileCacheMediumConst: true},
+			enableProfilesInternal: true,
+			enableProfiles:         false,
+			enableProfilesV2:       true,
+		},
+		{
+			name:                   "old managed sidecar with profiles V2 - should still disallow both flags",
+			image:                  "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1.18.0-gke.0@sha256:abcd",
+			expectedMap:            map[string]bool{GCSFuseProfileFlag: true, util.FileCacheMediumConst: true},
+			enableProfilesInternal: true,
+			enableProfiles:         true,
+			enableProfilesV2:       true,
+		},
+		{
+			name:                   "managed sidecar supporting profile only with profiles V2 - should still disallow file-cache-medium",
+			image:                  "gke.gcr.io/gcs-fuse-csi-driver-sidecar-mounter:v1.20.0-gke.2@sha256:abcd",
+			expectedMap:            map[string]bool{util.FileCacheMediumConst: true},
+			enableProfilesInternal: true,
+			enableProfiles:         true,
+			enableProfilesV2:       true,
+		},
 	}
 
 	for _, test := range cases {
 		driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableGcsfuseProfilesInternal = test.enableProfilesInternal
 		driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled = test.enableProfiles
+		driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableProfilesV2 = test.enableProfilesV2
 		resultMap := driver.generateDisallowedFlagsMap(test.image)
 		if diff := cmp.Diff(resultMap, test.expectedMap); diff != "" {
 			t.Errorf("error mismatch in test %s (-got +want):\n%s", test.name, diff)
