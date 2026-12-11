@@ -19,7 +19,6 @@ package testsuites
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
@@ -299,7 +298,9 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 			klog.Errorf("Failed while prepping anywherecache iam bindings for profiles tests: %v", err)
 		}
 		if shouldTestAnywhereCache() {
-			t.cleanupStaleAnywhereCacheBuckets(ctx)
+			if testDriver, ok := driver.(*specs.GCSFuseCSITestDriver); ok {
+				t.cleanupStaleAnywhereCacheBuckets(ctx, testDriver)
+			}
 		}
 		// Register cleanup before init so volumes created before a partial init
 		// failure are still cleaned up. The closure reads l.volumeResourceList when
@@ -724,7 +725,7 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 // cleanupStaleAnywhereCacheBuckets best-effort disables running/paused caches
 // and deletes flat buckets older than staleACBucketAge left behind by runs
 // whose AnywhereCaches were still "creating" at teardown.
-func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx context.Context) {
+func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx context.Context, testDriver *specs.GCSFuseCSITestDriver) {
 	project := os.Getenv(utils.ProjectEnvVar)
 	if project == "" {
 		return
@@ -757,11 +758,11 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 		if attrs.Created.IsZero() || time.Since(attrs.Created) < staleACBucketAge {
 			continue
 		}
-		t.cleanupStaleACBucket(sweepCtx, gcsClient.Bucket(attrs.Name), attrs.Name)
+		t.cleanupStaleACBucket(sweepCtx, testDriver, attrs.Name)
 	}
 }
 
-func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleACBucket(ctx context.Context, bkt *gostorage.BucketHandle, name string) {
+func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleACBucket(ctx context.Context, testDriver *specs.GCSFuseCSITestDriver, name string) {
 	acIter := t.storageControlClient.ListAnywhereCaches(ctx, &controlpb.ListAnywhereCachesRequest{
 		Parent: fmt.Sprintf("projects/_/buckets/%s", name),
 	})
@@ -787,30 +788,9 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleACBucket(ctx context.Context, 
 		return
 	}
 
-	objIter := bkt.Objects(ctx, nil)
-	for {
-		obj, err := objIter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			if !stderrors.Is(err, gostorage.ErrBucketNotExist) {
-				framework.Logf("Failed to list objects in stale bucket %q: %v", name, err)
-			}
-			return
-		}
-		if err := bkt.Object(obj.Name).Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrObjectNotExist) {
-			if !stderrors.Is(err, gostorage.ErrBucketNotExist) {
-				framework.Logf("Failed to delete object %q in stale bucket %q: %v", obj.Name, name, err)
-			}
-			return
-		}
-	}
-	if err := bkt.Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrBucketNotExist) {
+	if err := testDriver.DeleteBucket(ctx, name); err != nil {
 		framework.Logf("Failed to delete stale bucket %q: %v", name, err)
-		return
 	}
-	framework.Logf("Deleted stale AnywhereCache bucket %q", name)
 }
 
 func (t *gcsFuseCSIProfilesTestSuite) waitForAnywhereCacheDeletion(bucket string, ctx context.Context) error {

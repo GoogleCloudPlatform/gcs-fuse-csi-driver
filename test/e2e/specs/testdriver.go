@@ -208,7 +208,7 @@ func (n *GCSFuseCSITestDriver) PrepareTest(ctx context.Context, f *e2eframework.
 				e2eframework.Logf("Skipping bucket deletion for %s as it has been marked as should not delete", v.bucketName)
 				continue
 			}
-			if err := n.deleteBucket(ctx, v.bucketName); err != nil {
+			if err := n.DeleteBucket(ctx, v.bucketName); err != nil {
 				e2eframework.Logf("failed to delete bucket: %v", err)
 			}
 		}
@@ -642,8 +642,8 @@ func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, servi
 	return bucket.Name
 }
 
-// deleteBucket deletes the GCS bucket.
-func (n *GCSFuseCSITestDriver) deleteBucket(ctx context.Context, bucketName string) error {
+// DeleteBucket deletes the GCS bucket and its objects.
+func (n *GCSFuseCSITestDriver) DeleteBucket(ctx context.Context, bucketName string) error {
 	if bucketName == InvalidVolume {
 		return nil
 	}
