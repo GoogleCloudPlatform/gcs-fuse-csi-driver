@@ -650,35 +650,13 @@ func (t *gcsFuseCSIProfilesTestSuite) validateAC(vrList []*storageframework.Volu
 				// "creating" for up to 48 hours. Accept "creating" as well as "running"
 				// since this test only validates that the driver created the cache with
 				// the overridden config.
-				state := ac.State
-				framework.Logf("Policy check succeeded. State is %s...", state)
-
-				if !isValidAnywhereCacheState(state) {
-					g.Expect(fmt.Errorf("AnywhereCache in unexpected state %q", state)).To(gomega.Succeed())
-				}
-				framework.Logf("Success: AnywhereCache %q is in valid state %q", ac.Name, state)
+				framework.Logf("Policy check succeeded. State is %s...", ac.State)
+				g.Expect(strings.ToLower(ac.State)).To(gomega.BeElementOf(acCreating, acReady), "AnywhereCache in unexpected state %q", ac.State)
+				framework.Logf("Success: AnywhereCache %q is in valid state %q", ac.Name, ac.State)
 			}
 		}).WithTimeout(retryTimeout).
 			WithPolling(anywhereCacheBackoffDuration).
 			Should(gomega.Succeed())
-	}
-}
-
-func isValidAnywhereCacheState(state string) bool {
-	switch strings.ToLower(state) {
-	case acCreating, acReady:
-		return true
-	default:
-		return false
-	}
-}
-
-func shouldDisableStaleCache(state string) bool {
-	switch strings.ToLower(state) {
-	case acReady, acPaused:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -744,12 +722,11 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 }
 
 // cleanupStaleAnywhereCacheBuckets best-effort disables running/paused caches
-// and deletes empty flat buckets left behind by previous runs whose
-// AnywhereCaches were still in "creating" state at teardown.
+// and deletes flat buckets older than staleACBucketAge left behind by runs
+// whose AnywhereCaches were still "creating" at teardown.
 func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx context.Context) {
 	project := os.Getenv(utils.ProjectEnvVar)
 	if project == "" {
-		framework.Logf("Skipping stale AnywhereCache bucket cleanup: %s env var is empty", utils.ProjectEnvVar)
 		return
 	}
 	sweepCtx, cancel := context.WithTimeout(ctx, staleACSweepTimeout)
@@ -757,102 +734,87 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 
 	gcsClient, err := gostorage.NewClient(sweepCtx)
 	if err != nil {
-		framework.Logf("Skipping stale AnywhereCache bucket cleanup: failed to create GCS client: %v", err)
+		framework.Logf("Skipping stale AnywhereCache cleanup: %v", err)
 		return
 	}
 	defer gcsClient.Close()
 
-	now := time.Now()
 	bktIter := gcsClient.Buckets(sweepCtx, project)
 	bktIter.Prefix = specs.ProfilesAnywhereCacheBucketPrefix
 	for {
 		if sweepCtx.Err() != nil {
-			framework.Logf("Stale AnywhereCache bucket cleanup timed out after %s, stopping sweep", staleACSweepTimeout)
-			break
+			framework.Logf("Stale AnywhereCache cleanup timed out after %s", staleACSweepTimeout)
+			return
 		}
 		attrs, err := bktIter.Next()
 		if err == iterator.Done {
-			break
+			return
 		}
 		if err != nil {
 			framework.Logf("Stale AnywhereCache bucket listing error: %v", err)
 			return
 		}
-		if !isStaleACBucket(attrs.Created, now) {
+		if attrs.Created.IsZero() || time.Since(attrs.Created) < staleACBucketAge {
 			continue
 		}
-		// HNS/ZB buckets need folder deletion and are not created with AnywhereCache.
+		// HNS/ZB buckets need folder deletion and never use AnywhereCache.
 		if attrs.HierarchicalNamespace != nil && attrs.HierarchicalNamespace.Enabled {
-			framework.Logf("Skipping HNS bucket %q during stale AnywhereCache cleanup", attrs.Name)
 			continue
 		}
-
-		// Inspect caches on this stale bucket.
-		acIter := t.storageControlClient.ListAnywhereCaches(sweepCtx, &controlpb.ListAnywhereCachesRequest{
-			Parent: fmt.Sprintf("projects/_/buckets/%s", attrs.Name),
-		})
-		cacheCount := 0
-		listErr := false
-		for {
-			cache, err := acIter.Next()
-			if err == iterator.Done {
-				break
-			}
-			if err != nil {
-				framework.Logf("Failed to list AnywhereCaches for stale bucket %q: %v", attrs.Name, err)
-				listErr = true
-				break
-			}
-			cacheCount++
-			if shouldDisableStaleCache(cache.State) {
-				framework.Logf("Disabling stale AnywhereCache %s (state %q) on bucket %q", cache.Name, cache.State, attrs.Name)
-				if _, err := t.storageControlClient.DisableAnywhereCache(sweepCtx, &controlpb.DisableAnywhereCacheRequest{Name: cache.Name}); err != nil {
-					framework.Logf("Failed to disable stale AnywhereCache %s: %v", cache.Name, err)
-				}
-			}
-		}
-		if listErr || cacheCount > 0 {
-			continue
-		}
-
-		if err := deleteBucketAndObjects(sweepCtx, gcsClient.Bucket(attrs.Name)); err != nil {
-			framework.Logf("Failed to delete stale bucket %q: %v", attrs.Name, err)
-		} else {
-			framework.Logf("Deleted stale AnywhereCache bucket %q", attrs.Name)
-		}
+		t.cleanupStaleACBucket(sweepCtx, gcsClient.Bucket(attrs.Name), attrs.Name)
 	}
 }
 
-func isStaleACBucket(created, now time.Time) bool {
-	return !created.IsZero() && now.Sub(created) >= staleACBucketAge
-}
-
-func deleteBucketAndObjects(ctx context.Context, bkt *gostorage.BucketHandle) error {
-	objIter := bkt.Objects(ctx, nil)
+func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleACBucket(ctx context.Context, bkt *gostorage.BucketHandle, name string) {
+	acIter := t.storageControlClient.ListAnywhereCaches(ctx, &controlpb.ListAnywhereCachesRequest{
+		Parent: fmt.Sprintf("projects/_/buckets/%s", name),
+	})
+	hasCaches := false
 	for {
-		attrs, err := objIter.Next()
+		cache, err := acIter.Next()
 		if err == iterator.Done {
 			break
 		}
 		if err != nil {
-			if stderrors.Is(err, gostorage.ErrBucketNotExist) {
-				return nil
-			}
-			return fmt.Errorf("listing objects: %w", err)
+			framework.Logf("Failed to list AnywhereCaches for stale bucket %q: %v", name, err)
+			return
 		}
-		if err := bkt.Object(attrs.Name).Delete(ctx); err != nil {
-			if stderrors.Is(err, gostorage.ErrBucketNotExist) {
-				return nil
+		hasCaches = true
+		if state := strings.ToLower(cache.State); state == acReady || state == acPaused {
+			framework.Logf("Disabling stale AnywhereCache %s (%s)", cache.Name, cache.State)
+			if _, err := t.storageControlClient.DisableAnywhereCache(ctx, &controlpb.DisableAnywhereCacheRequest{Name: cache.Name}); err != nil {
+				framework.Logf("Failed to disable stale AnywhereCache %s: %v", cache.Name, err)
 			}
-			if !stderrors.Is(err, gostorage.ErrObjectNotExist) {
-				return fmt.Errorf("deleting object %q: %w", attrs.Name, err)
+		}
+	}
+	if hasCaches {
+		return
+	}
+
+	objIter := bkt.Objects(ctx, nil)
+	for {
+		obj, err := objIter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			if !stderrors.Is(err, gostorage.ErrBucketNotExist) {
+				framework.Logf("Failed to list objects in stale bucket %q: %v", name, err)
 			}
+			return
+		}
+		if err := bkt.Object(obj.Name).Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrObjectNotExist) {
+			if !stderrors.Is(err, gostorage.ErrBucketNotExist) {
+				framework.Logf("Failed to delete object %q in stale bucket %q: %v", obj.Name, name, err)
+			}
+			return
 		}
 	}
 	if err := bkt.Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrBucketNotExist) {
-		return err
+		framework.Logf("Failed to delete stale bucket %q: %v", name, err)
+		return
 	}
-	return nil
+	framework.Logf("Deleted stale AnywhereCache bucket %q", name)
 }
 
 func (t *gcsFuseCSIProfilesTestSuite) waitForAnywhereCacheDeletion(bucket string, ctx context.Context) error {
