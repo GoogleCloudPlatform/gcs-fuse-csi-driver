@@ -83,6 +83,7 @@ const (
 
 	acCreating = "creating"
 	acReady    = "running"
+	acDisabled = "disabled"
 
 	vbm = storagev1.VolumeBindingWaitForFirstConsumer
 
@@ -285,8 +286,8 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 
 	})
 
-	// ginkgo.PrioritySpec should be set to a high value as to guarantee it runs early in e2e queue to prevent timeouts.
-	// Running this test first gives it time to create and delete the anywhere cache which can take up to 2 hours.
+	// ginkgo.PrioritySpec is set high so this test runs early in the e2e queue
+	// when a running AnywhereCache needs time to be disabled and deleted.
 	ginkgo.It("should override profiles all overridable values", ginkgo.SpecPriority(10), func() {
 		err := utils.AddComputeBindingForAC(ctx)
 		if err != nil {
@@ -637,28 +638,24 @@ func (t *gcsFuseCSIProfilesTestSuite) validateAC(vrList []*storageframework.Volu
 				g.Expect(ac.AdmissionPolicy).To(gomega.BeElementOf(allowedPolicies), "AC AdmissionPolicy mismatch")
 
 				// State Validation.
-				state := ac.State
-				framework.Logf("Policy check succeeded. State is %s...", state)
-
-				switch state {
-				case acCreating:
-					// Fail the expectation so Eventually retries.
-					g.Expect(fmt.Errorf("AnywhereCache in unexpected state %q", state)).To(gomega.Succeed())
-				case acReady:
-					framework.Logf("Success: AnywhereCache %q is in ready state", ac.Name)
-					// Continue the iterator to ensure no other ACs exist
-					continue
-				default:
-					g.Expect(fmt.Errorf("AnywhereCache in unexpected state %q", state)).To(gomega.Succeed())
-				}
+				// During GCS capacity shortages, AnywhereCache provisioning can stay in
+				// "creating" for up to 48 hours. Accept "creating" as well as "running"
+				// since this test only validates that the driver created the cache with
+				// the overridden config.
+				framework.Logf("Policy check succeeded. State is %s...", ac.State)
+				g.Expect(strings.ToLower(ac.State)).To(gomega.BeElementOf(acCreating, acReady), "AnywhereCache in unexpected state %q", ac.State)
+				framework.Logf("Success: AnywhereCache %q is in valid state %q", ac.Name, ac.State)
 			}
-		}).WithTimeout(acBackoffCap). // Set a high ceiling, the 'Steps' will limit the actual time
-						WithPolling(anywhereCacheBackoffDuration).
-						Should(gomega.Succeed())
+		}).WithTimeout(retryTimeout).
+			WithPolling(anywhereCacheBackoffDuration).
+			Should(gomega.Succeed())
 	}
 }
 
-// disableAC disables AnywhereCaches created during test. This is needed because buckets with AC cannot be deleted. You must first disable AC and wait for it to be deleted.
+// disableAC disables AnywhereCaches created during test. This is needed because
+// buckets with AC cannot be deleted. Caches still in "creating" cannot be
+// disabled yet; they are skipped so teardown does not fail and left for
+// project cleanup (e.g., Boskos janitor) once they leave "creating".
 func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.VolumeResource, ctx context.Context) {
 	bucketsNeedingACDeletion := []string{}
 	disableErrors := []error{}
@@ -667,34 +664,45 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 		if vr.Pv.Spec.StorageClassName != "gcsfusecsi-serving" {
 			continue
 		}
-		bucketsNeedingACDeletion = append(bucketsNeedingACDeletion, vr.Pv.Spec.CSI.VolumeHandle)
 
 		req := &controlpb.ListAnywhereCachesRequest{
 			Parent: fmt.Sprintf("projects/_/buckets/%s", vr.Pv.Spec.CSI.VolumeHandle),
 		}
 		acIterator := t.storageControlClient.ListAnywhereCaches(ctx, req)
+		waitForDeletion := false
 		for {
-			// Get the next item
 			cache, err := acIterator.Next()
-
 			if err == iterator.Done {
 				break
 			}
-
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error encountered while listing AnywhereCaches: %v", err)
 
-			req := &controlpb.DisableAnywhereCacheRequest{
-				Name: cache.Name,
-			}
-			framework.Logf("Disabling AnywhereCache: %s", cache.Name)
-			_, err = t.storageControlClient.DisableAnywhereCache(ctx, req)
-			if err != nil {
-				disableErrors = append(disableErrors, err)
+			switch strings.ToLower(cache.State) {
+			case acCreating:
+				framework.Logf("Skipping disable for AnywhereCache %s in state %q", cache.Name, cache.State)
+			case acDisabled:
+				framework.Logf("AnywhereCache %s is already in state %q; waiting for deletion", cache.Name, cache.State)
+				waitForDeletion = true
+			default:
+				disableReq := &controlpb.DisableAnywhereCacheRequest{
+					Name: cache.Name,
+				}
+				framework.Logf("Disabling AnywhereCache: %s", cache.Name)
+				if _, err = t.storageControlClient.DisableAnywhereCache(ctx, disableReq); err != nil {
+					disableErrors = append(disableErrors, err)
+					continue
+				}
+				waitForDeletion = true
 			}
 		}
-
+		if waitForDeletion {
+			bucketsNeedingACDeletion = append(bucketsNeedingACDeletion, vr.Pv.Spec.CSI.VolumeHandle)
+		}
 	}
 	gomega.Expect(disableErrors).To(gomega.BeEmpty(), "error(s) encountered while disabling AnywhereCaches: %v", disableErrors)
+	if len(bucketsNeedingACDeletion) == 0 {
+		return
+	}
 	framework.Logf("Disabled AnywhereCaches now waiting for caches to be deleted")
 	var deletionErrors []error
 	for _, bucket := range bucketsNeedingACDeletion {

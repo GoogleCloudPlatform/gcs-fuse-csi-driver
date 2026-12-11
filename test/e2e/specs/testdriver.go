@@ -246,8 +246,15 @@ func (n *GCSFuseCSITestDriver) CreateVolume(ctx context.Context, config *storage
 		case EnableKernelParamsPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 		case ProfilesOverrideAllOverridablePrefix, SharedMountProfilesPrefix:
-			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
-			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
+			prefix := ""
+			if config.Prefix == ProfilesOverrideAllOverridablePrefix &&
+				os.Getenv(utils.TestWithAnywhereCacheEnvVar) == "true" && !n.EnableZB {
+				prefix = ProfilesAnywhereCacheBucketPrefix
+			}
+			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, prefix)
+			if err := n.giveDriverAccessToBucketForProfiles(ctx, bucketName); err != nil {
+				e2eframework.Failf("Failed to give driver access to bucket %q: %v", bucketName, err)
+			}
 		case ProfilesControllerCrashTestPrefix:
 			bucketName = gcsfuseCSIProfilesStaticBucket
 			// IAM policy is handled by the testdriver.go create bucket flow,
@@ -603,6 +610,11 @@ func (n *GCSFuseCSITestDriver) RemoveIAMPolicy(ctx context.Context, bucket *stor
 
 // createBucket creates a GCS bucket.
 func (n *GCSFuseCSITestDriver) createBucket(ctx context.Context, serviceAccountNamespace string) string {
+	return n.createBucketWithPrefix(ctx, serviceAccountNamespace, "")
+}
+
+// createBucketWithPrefix creates a GCS bucket whose name starts with prefix.
+func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, serviceAccountNamespace, prefix string) string {
 	storageService, err := n.prepareStorageService(ctx)
 	if err != nil {
 		e2eframework.Failf("Failed to prepare storage service: %v", err)
@@ -611,7 +623,7 @@ func (n *GCSFuseCSITestDriver) createBucket(ctx context.Context, serviceAccountN
 	// so there is no need to check if the bucket already exists
 	newBucket := &storage.ServiceBucket{
 		Project:                        n.meta.GetProjectID(),
-		Name:                           uuid.NewString(),
+		Name:                           prefix + uuid.NewString(),
 		Location:                       n.bucketLocation,
 		EnableUniformBucketLevelAccess: true,
 		EnableHierarchicalNamespace:    n.EnableHierarchicalNamespace,
