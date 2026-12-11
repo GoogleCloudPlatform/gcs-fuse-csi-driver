@@ -761,12 +761,18 @@ func (driver *GCSDriver) generateDisallowedFlagsMap(gcsFuseSidecarImage string) 
 		return disallowedFlags
 	}
 
-	shouldPassProfilesFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.EnableGcsfuseProfilesInternal && util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseProfilesMinVersion, driver.config.AssumeGoodSidecarVersion)
+	profilesCfg := driver.config.FeatureOptions.FeatureGCSFuseProfiles
+	// Under Profiles V2, allow profile flags for non-managed sidecar images; managed images still go through version checks below.
+	allowPrivateSidecar := profilesCfg.Enabled && profilesCfg.EnableProfilesV2 && !util.IsManagedSidecarImage(gcsFuseSidecarImage)
+
+	shouldPassProfilesFlag := profilesCfg.EnableGcsfuseProfilesInternal &&
+		(allowPrivateSidecar || util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseProfilesMinVersion, driver.config.AssumeGoodSidecarVersion))
 	if !shouldPassProfilesFlag {
 		disallowedFlags[GCSFuseProfileFlag] = true
 	}
 
-	shouldPassFileCacheMediumFlag := driver.config.FeatureOptions.FeatureGCSFuseProfiles.Enabled && util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseFileCacheMediumMinVersion, driver.config.AssumeGoodSidecarVersion)
+	shouldPassFileCacheMediumFlag := profilesCfg.Enabled &&
+		(allowPrivateSidecar || util.IsSidecarVersionSupportedForGivenFeature(gcsFuseSidecarImage, GCSFuseFileCacheMediumMinVersion, driver.config.AssumeGoodSidecarVersion))
 	if !shouldPassFileCacheMediumFlag {
 		disallowedFlags[util.FileCacheMediumConst] = true
 	}
