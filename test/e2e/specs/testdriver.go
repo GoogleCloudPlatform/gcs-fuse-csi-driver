@@ -208,7 +208,7 @@ func (n *GCSFuseCSITestDriver) PrepareTest(ctx context.Context, f *e2eframework.
 				e2eframework.Logf("Skipping bucket deletion for %s as it has been marked as should not delete", v.bucketName)
 				continue
 			}
-			if err := n.DeleteBucket(ctx, v.bucketName); err != nil {
+			if err := n.deleteBucket(ctx, v.bucketName); err != nil {
 				e2eframework.Logf("failed to delete bucket: %v", err)
 			}
 		}
@@ -246,16 +246,8 @@ func (n *GCSFuseCSITestDriver) CreateVolume(ctx context.Context, config *storage
 		case EnableKernelParamsPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 		case ProfilesOverrideAllOverridablePrefix, SharedMountProfilesPrefix:
-			prefix := ""
-			if config.Prefix == ProfilesOverrideAllOverridablePrefix &&
-				os.Getenv(utils.TestWithAnywhereCacheEnvVar) == "true" &&
-				!n.EnableZB && !n.EnableHierarchicalNamespace {
-				prefix = ProfilesAnywhereCacheBucketPrefix
-			}
-			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, prefix)
-			if err := n.giveDriverAccessToBucketForProfiles(ctx, bucketName); err != nil {
-				e2eframework.Failf("Failed to give driver access to bucket %q: %v", bucketName, err)
-			}
+			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
+			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
 		case ProfilesControllerCrashTestPrefix:
 			bucketName = gcsfuseCSIProfilesStaticBucket
 			// IAM policy is handled by the testdriver.go create bucket flow,
@@ -611,11 +603,6 @@ func (n *GCSFuseCSITestDriver) RemoveIAMPolicy(ctx context.Context, bucket *stor
 
 // createBucket creates a GCS bucket.
 func (n *GCSFuseCSITestDriver) createBucket(ctx context.Context, serviceAccountNamespace string) string {
-	return n.createBucketWithPrefix(ctx, serviceAccountNamespace, "")
-}
-
-// createBucketWithPrefix creates a GCS bucket whose name starts with prefix.
-func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, serviceAccountNamespace, prefix string) string {
 	storageService, err := n.prepareStorageService(ctx)
 	if err != nil {
 		e2eframework.Failf("Failed to prepare storage service: %v", err)
@@ -624,7 +611,7 @@ func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, servi
 	// so there is no need to check if the bucket already exists
 	newBucket := &storage.ServiceBucket{
 		Project:                        n.meta.GetProjectID(),
-		Name:                           prefix + uuid.NewString(),
+		Name:                           uuid.NewString(),
 		Location:                       n.bucketLocation,
 		EnableUniformBucketLevelAccess: true,
 		EnableHierarchicalNamespace:    n.EnableHierarchicalNamespace,
@@ -642,8 +629,8 @@ func (n *GCSFuseCSITestDriver) createBucketWithPrefix(ctx context.Context, servi
 	return bucket.Name
 }
 
-// DeleteBucket deletes the GCS bucket and its objects.
-func (n *GCSFuseCSITestDriver) DeleteBucket(ctx context.Context, bucketName string) error {
+// deleteBucket deletes the GCS bucket.
+func (n *GCSFuseCSITestDriver) deleteBucket(ctx context.Context, bucketName string) error {
 	if bucketName == InvalidVolume {
 		return nil
 	}

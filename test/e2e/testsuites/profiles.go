@@ -46,7 +46,6 @@ import (
 	admissionapi "k8s.io/pod-security-admission/api"
 
 	// The client library for IAM Admin API
-	gostorage "cloud.google.com/go/storage"
 	control "cloud.google.com/go/storage/control/apiv2"
 	"cloud.google.com/go/storage/control/apiv2/controlpb"
 )
@@ -82,12 +81,9 @@ const (
 
 	gcsFuseCsiRecommendationLog = "GCSFuseCSIRecommendation"
 
-	acCreating          = "creating"
-	acReady             = "running"
-	acPaused            = "paused"
-	acDisabled          = "disabled"
-	staleACBucketAge    = 2 * time.Hour
-	staleACSweepTimeout = 2 * time.Minute
+	acCreating = "creating"
+	acReady    = "running"
+	acDisabled = "disabled"
 
 	vbm = storagev1.VolumeBindingWaitForFirstConsumer
 
@@ -296,11 +292,6 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		err := utils.AddComputeBindingForAC(ctx)
 		if err != nil {
 			klog.Errorf("Failed while prepping anywherecache iam bindings for profiles tests: %v", err)
-		}
-		if shouldTestAnywhereCache() {
-			if testDriver, ok := driver.(*specs.GCSFuseCSITestDriver); ok {
-				t.cleanupStaleAnywhereCacheBuckets(ctx, testDriver)
-			}
 		}
 		// Register cleanup before init so volumes created before a partial init
 		// failure are still cleaned up. The closure reads l.volumeResourceList when
@@ -663,8 +654,8 @@ func (t *gcsFuseCSIProfilesTestSuite) validateAC(vrList []*storageframework.Volu
 
 // disableAC disables AnywhereCaches created during test. This is needed because
 // buckets with AC cannot be deleted. Caches still in "creating" cannot be
-// disabled yet; they are left for cleanupStaleAnywhereCacheBuckets on a future
-// run.
+// disabled yet; they are skipped so teardown does not fail and left for
+// project cleanup (e.g., Boskos janitor) once they leave "creating".
 func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.VolumeResource, ctx context.Context) {
 	bucketsNeedingACDeletion := []string{}
 	disableErrors := []error{}
@@ -688,7 +679,7 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 
 			switch strings.ToLower(cache.State) {
 			case acCreating:
-				framework.Logf("Skipping disable for AnywhereCache %s in state %q; will be cleaned up on a future run", cache.Name, cache.State)
+				framework.Logf("Skipping disable for AnywhereCache %s in state %q", cache.Name, cache.State)
 			case acDisabled:
 				framework.Logf("AnywhereCache %s is already in state %q; waiting for deletion", cache.Name, cache.State)
 				waitForDeletion = true
@@ -720,77 +711,6 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 		}
 	}
 	gomega.Expect(utilerrors.NewAggregate(deletionErrors)).To(gomega.Succeed(), "error(s) encountered while waiting for AnywhereCache deletion")
-}
-
-// cleanupStaleAnywhereCacheBuckets best-effort disables running/paused caches
-// and deletes flat buckets older than staleACBucketAge left behind by runs
-// whose AnywhereCaches were still "creating" at teardown.
-func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx context.Context, testDriver *specs.GCSFuseCSITestDriver) {
-	project := os.Getenv(utils.ProjectEnvVar)
-	if project == "" {
-		return
-	}
-	sweepCtx, cancel := context.WithTimeout(ctx, staleACSweepTimeout)
-	defer cancel()
-
-	gcsClient, err := gostorage.NewClient(sweepCtx)
-	if err != nil {
-		framework.Logf("Skipping stale AnywhereCache cleanup: %v", err)
-		return
-	}
-	defer gcsClient.Close()
-
-	bktIter := gcsClient.Buckets(sweepCtx, project)
-	bktIter.Prefix = specs.ProfilesAnywhereCacheBucketPrefix
-	for {
-		if sweepCtx.Err() != nil {
-			framework.Logf("Stale AnywhereCache cleanup timed out after %s", staleACSweepTimeout)
-			return
-		}
-		attrs, err := bktIter.Next()
-		if err == iterator.Done {
-			return
-		}
-		if err != nil {
-			framework.Logf("Stale AnywhereCache bucket listing error: %v", err)
-			return
-		}
-		if attrs.Created.IsZero() || time.Since(attrs.Created) < staleACBucketAge {
-			continue
-		}
-		t.cleanupStaleACBucket(sweepCtx, testDriver, attrs.Name)
-	}
-}
-
-func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleACBucket(ctx context.Context, testDriver *specs.GCSFuseCSITestDriver, name string) {
-	acIter := t.storageControlClient.ListAnywhereCaches(ctx, &controlpb.ListAnywhereCachesRequest{
-		Parent: fmt.Sprintf("projects/_/buckets/%s", name),
-	})
-	hasCaches := false
-	for {
-		cache, err := acIter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			framework.Logf("Failed to list AnywhereCaches for stale bucket %q: %v", name, err)
-			return
-		}
-		hasCaches = true
-		if state := strings.ToLower(cache.State); state == acReady || state == acPaused {
-			framework.Logf("Disabling stale AnywhereCache %s (%s)", cache.Name, cache.State)
-			if _, err := t.storageControlClient.DisableAnywhereCache(ctx, &controlpb.DisableAnywhereCacheRequest{Name: cache.Name}); err != nil {
-				framework.Logf("Failed to disable stale AnywhereCache %s: %v", cache.Name, err)
-			}
-		}
-	}
-	if hasCaches {
-		return
-	}
-
-	if err := testDriver.DeleteBucket(ctx, name); err != nil {
-		framework.Logf("Failed to delete stale bucket %q: %v", name, err)
-	}
 }
 
 func (t *gcsFuseCSIProfilesTestSuite) waitForAnywhereCacheDeletion(bucket string, ctx context.Context) error {
