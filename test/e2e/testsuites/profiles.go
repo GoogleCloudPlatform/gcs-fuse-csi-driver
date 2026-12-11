@@ -28,6 +28,7 @@ import (
 	"local/test/e2e/utils"
 
 	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"google.golang.org/api/iterator"
@@ -68,6 +69,7 @@ const (
 	anywhereCacheAdmissionPolicyKey = "anywhereCacheAdmissionPolicy"
 	anywhereCacheTTLKey             = "anywhereCacheTTL"
 	bucketScanResyncPeriodKey       = "bucketScanResyncPeriod"
+	bucketScanTimeoutKey            = "bucketScanTimeout"
 	useBucketMetricsKey             = "useBucketMetrics"
 
 	anywhereCacheBackoffDuration = 22 * time.Second
@@ -103,6 +105,14 @@ var (
 		putil.AnnotationStatus:          "completed",
 		putil.AnnotationNumObjects:      "20099789",
 		putil.AnnotationTotalSize:       "1422508687360",
+	}
+	bucketScanAnnotations = []string{
+		putil.AnnotationStatus,
+		putil.AnnotationNumObjects,
+		putil.AnnotationTotalSize,
+		putil.AnnotationLastUpdatedTime,
+		putil.AnnotationLocationType,
+		putil.AnnotationHNSEnabled,
 	}
 )
 
@@ -150,7 +160,7 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 	ctx := context.Background()
 
-	init := func(configPrefix ...string) *storageframework.PerTestConfig {
+	init := func(profilesV2 bool, configPrefix ...string) *storageframework.PerTestConfig {
 		// Validate IAM Role exists. Currently disabled as the role is not created is not allowed in boskos projects.
 		// TODO(fuechr): Reenable once we have a way to create the role in boskos projects.
 		// projectID := os.Getenv(utils.ProjectEnvVar)
@@ -184,11 +194,11 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		switch testScenario {
 		case specs.ProfilesControllerCrashTestPrefix:
 			l.volumeResourceList = append(l.volumeResourceList, storageframework.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{}))
-			l.volumeResourceList[0] = modifyAndRedeployPVCPVs(ctx, f, testScenario, l.config, l.volumeResourceList[0], checkpointingProfile) // Setting to checkpointing to avoid the anywhere cache worklfow.
+			l.volumeResourceList[0] = modifyAndRedeployPVCPVs(ctx, f, testScenario, l.config, l.volumeResourceList[0], checkpointingProfile, profilesV2) // Setting to checkpointing to avoid the anywhere cache worklfow.
 		default:
 			for i, profile := range availableProfiles {
 				l.volumeResourceList = append(l.volumeResourceList, storageframework.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{}))
-				l.volumeResourceList[i] = modifyAndRedeployPVCPVs(ctx, f, testScenario, l.config, l.volumeResourceList[i], profile)
+				l.volumeResourceList[i] = modifyAndRedeployPVCPVs(ctx, f, testScenario, l.config, l.volumeResourceList[i], profile, profilesV2)
 			}
 		}
 		return l.config
@@ -240,8 +250,11 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		if IsOSSEnvVar != "true" {
 			ginkgo.Skip("Skipping profiles controller crash test for managed, killing the managed controller is not a supported operation")
 		}
+		if isProfilesV2(ctx, f.ClientSet) {
+			ginkgo.Skip("Skipping bucket rescan test when Profiles V2 is enabled because V2 does not run bucket scans")
+		}
 
-		testConfig := init(specs.ProfilesControllerCrashTestPrefix)
+		testConfig := init(false, specs.ProfilesControllerCrashTestPrefix)
 		killController(ctx, testConfig)
 		defer cleanup()
 
@@ -288,6 +301,7 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 	// ginkgo.PrioritySpec should be set to a high value as to guarantee it runs early in e2e queue to prevent timeouts.
 	// Running this test first gives it time to create and delete the anywhere cache which can take up to 2 hours.
 	ginkgo.It("should override profiles all overridable values", ginkgo.SpecPriority(10), func() {
+		profilesV2 := isProfilesV2(ctx, f.ClientSet)
 		err := utils.AddComputeBindingForAC(ctx)
 		if err != nil {
 			klog.Errorf("Failed while prepping anywherecache iam bindings for profiles tests: %v", err)
@@ -296,15 +310,31 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		// failure are still cleaned up. The closure reads l.volumeResourceList when
 		// it runs, so it sees the volumes created by init.
 		ginkgo.DeferCleanup(cleanup)
-		init(specs.ProfilesOverrideAllOverridablePrefix)
+		init(profilesV2, specs.ProfilesOverrideAllOverridablePrefix)
 
-		for _, vr := range l.volumeResourceList {
-			validatePVAnnotationsAndReturnScan(gomega.Default, vr.Pv.Name, map[string]string{
-				putil.AnnotationNumObjects:      "40",
-				putil.AnnotationTotalSize:       "50",
-				putil.AnnotationStatus:          putil.ScanOverride,
-				putil.AnnotationLastUpdatedTime: "anything", // This value is ignored, we just verify a timestamp was set
-			}, ctx)
+		if profilesV2 {
+			// On managed clusters, the mutating webhook rolls out separately from the
+			// CSI driver, so only require the injected StorageClass attribute in OSS runs.
+			if os.Getenv(specs.IsOSSEnvVar) == "true" {
+				ginkgo.By("Verifying webhook injected storage class name into PV volumeAttributes")
+				for _, vr := range l.volumeResourceList {
+					pv := getPV(vr.Pv.Name, ctx)
+					gomega.Expect(pv.Spec.CSI).NotTo(gomega.BeNil(), "PV %s should have CSI spec", pv.Name)
+					gomega.Expect(pv.Spec.CSI.VolumeAttributes).To(
+						gomega.HaveKeyWithValue(webhook.GcsfuseStorageClassNameVolumeAttribute, vr.Pv.Spec.StorageClassName),
+						"PV %s should have storage class name injected into volumeAttributes", pv.Name,
+					)
+				}
+			}
+		} else {
+			for _, vr := range l.volumeResourceList {
+				validatePVAnnotationsAndReturnScan(gomega.Default, vr.Pv.Name, map[string]string{
+					putil.AnnotationNumObjects:      "40",
+					putil.AnnotationTotalSize:       "50",
+					putil.AnnotationStatus:          putil.ScanOverride,
+					putil.AnnotationLastUpdatedTime: "anything", // This value is ignored, we just verify a timestamp was set
+				}, ctx)
+			}
 		}
 
 		ginkgo.By("Configuring the profiles pods")
@@ -327,6 +357,17 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		ginkgo.By("Checking that the pods are running")
 		for _, tPod := range podsArray {
 			tPod.WaitForRunning(ctx)
+		}
+
+		if profilesV2 {
+			ginkgo.By("Verifying no bucket scan annotations were written in Profiles V2")
+			for _, vr := range l.volumeResourceList {
+				pv := getPV(vr.Pv.Name, ctx)
+				gomega.Expect(putil.PvAnnotationIntersection(pv, bucketScanAnnotations)).To(
+					gomega.BeEmpty(),
+					"PV %s should not have bucket scan annotations in Profiles V2", pv.Name,
+				)
+			}
 		}
 
 		ginkgo.By("Checking that the pod command exec with no error")
@@ -370,6 +411,16 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		t.validateAC(l.volumeResourceList, ctx)
 		klog.Infof("Successfully validated AnywhereCache creation for all profiles test")
 	})
+}
+
+// isProfilesV2 checks whether the cluster's gcsfusecsi-training StorageClass
+// omits bucketScanTimeout, which V1 StorageClasses set and V2 removes.
+func isProfilesV2(ctx context.Context, cs kubernetes.Interface) bool {
+	ginkgo.GinkgoHelper()
+	sc, err := cs.StorageV1().StorageClasses().Get(ctx, trainingProfile, metav1.GetOptions{})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get StorageClass %s", trainingProfile)
+	_, hasBucketScanTimeout := sc.Parameters[bucketScanTimeoutKey]
+	return !hasBucketScanTimeout
 }
 
 // shouldTestAnywhereCache reports whether the profiles tests should create and
@@ -440,7 +491,7 @@ func killController(ctx context.Context, config *storageframework.PerTestConfig)
 // StorageClass on pre-provisioned PVs directly during creation. To work around this,
 // we let the framework create the resources, then delete them, modify the specs,
 // and recreate them with the desired profile-specific settings.
-func modifyAndRedeployPVCPVs(ctx context.Context, f *framework.Framework, testScenario string, config *storageframework.PerTestConfig, vr *storageframework.VolumeResource, profile string) *storageframework.VolumeResource {
+func modifyAndRedeployPVCPVs(ctx context.Context, f *framework.Framework, testScenario string, config *storageframework.PerTestConfig, vr *storageframework.VolumeResource, profile string, profilesV2 bool) *storageframework.VolumeResource {
 	klog.Infof("Modifying PV and PVC for profile: %s, vr : %s", profile, vr.Pv.Spec.CSI.VolumeHandle)
 	cs := config.Framework.ClientSet
 	cs.CoreV1().PersistentVolumeClaims(config.Framework.Namespace.Name).Delete(ctx, vr.Pvc.Name, metav1.DeleteOptions{})
@@ -450,7 +501,7 @@ func modifyAndRedeployPVCPVs(ctx context.Context, f *framework.Framework, testSc
 
 	// Modify PV & PVC.
 	klog.Infof("pv annotations before %s", vr.Pv.Annotations)
-	vr.Pv = modifyPVForProfiles(testScenario, vr.Pv, profile)
+	vr.Pv = modifyPVForProfiles(testScenario, vr.Pv, profile, profilesV2)
 	klog.Infof("pv annotations after %s", vr.Pv.Annotations)
 	vr.Pvc = modifyPVCForProfiles(vr.Pvc, profile)
 
@@ -529,7 +580,7 @@ func modifyPVCForProfiles(pvc *v1.PersistentVolumeClaim, sc string) *v1.Persiste
 	pvc.Name = pvc.Name + "-modified"
 	return sanitizeForRecreationPVC(pvc)
 }
-func modifyPVForProfiles(testScenario string, pv *v1.PersistentVolume, sc string) *v1.PersistentVolume {
+func modifyPVForProfiles(testScenario string, pv *v1.PersistentVolume, sc string, profilesV2 bool) *v1.PersistentVolume {
 	va := pv.Spec.CSI.VolumeAttributes
 	annotations := pv.Annotations
 	if annotations == nil {
@@ -542,10 +593,12 @@ func modifyPVForProfiles(testScenario string, pv *v1.PersistentVolume, sc string
 
 	switch testScenario {
 	case specs.ProfilesOverrideAllOverridablePrefix:
-		// Modify Annotations.
-		annotations[putil.AnnotationNumObjects] = "40"
-		annotations[putil.AnnotationTotalSize] = "50"
-		annotations[putil.AnnotationStatus] = putil.ScanOverride
+		if !profilesV2 {
+			// Modify Annotations.
+			annotations[putil.AnnotationNumObjects] = "40"
+			annotations[putil.AnnotationTotalSize] = "50"
+			annotations[putil.AnnotationStatus] = putil.ScanOverride
+		}
 
 		// Modify Mount Options.
 		mo = append(mo, fmt.Sprintf("%s:%s", metadataStatCacheMaxSizeMiBMountOptionKey, "10"))
