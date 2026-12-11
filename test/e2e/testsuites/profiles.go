@@ -673,25 +673,6 @@ func isValidAnywhereCacheState(state string) bool {
 	}
 }
 
-type acCleanupAction int
-
-const (
-	acCleanupSkip acCleanupAction = iota
-	acCleanupDisableAndWait
-	acCleanupWaitOnly
-)
-
-func classifyCacheForTeardown(state string) acCleanupAction {
-	switch strings.ToLower(state) {
-	case acCreating:
-		return acCleanupSkip
-	case acDisabled:
-		return acCleanupWaitOnly
-	default:
-		return acCleanupDisableAndWait
-	}
-}
-
 func shouldDisableStaleCache(state string) bool {
 	switch strings.ToLower(state) {
 	case acReady, acPaused:
@@ -726,13 +707,13 @@ func (t *gcsFuseCSIProfilesTestSuite) disableAC(vrList []*storageframework.Volum
 			}
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error encountered while listing AnywhereCaches: %v", err)
 
-			switch classifyCacheForTeardown(cache.State) {
-			case acCleanupSkip:
+			switch strings.ToLower(cache.State) {
+			case acCreating:
 				framework.Logf("Skipping disable for AnywhereCache %s in state %q; will be cleaned up on a future run", cache.Name, cache.State)
-			case acCleanupWaitOnly:
+			case acDisabled:
 				framework.Logf("AnywhereCache %s is already in state %q; waiting for deletion", cache.Name, cache.State)
 				waitForDeletion = true
-			case acCleanupDisableAndWait:
+			default:
 				disableReq := &controlpb.DisableAnywhereCacheRequest{
 					Name: cache.Name,
 				}
