@@ -859,8 +859,13 @@ func deleteBucketAndObjects(ctx context.Context, bkt *gostorage.BucketHandle) er
 			}
 			return fmt.Errorf("listing objects: %w", err)
 		}
-		if err := bkt.Object(attrs.Name).Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrObjectNotExist) {
-			return fmt.Errorf("deleting object %q: %w", attrs.Name, err)
+		if err := bkt.Object(attrs.Name).Delete(ctx); err != nil {
+			if stderrors.Is(err, gostorage.ErrBucketNotExist) {
+				return nil
+			}
+			if !stderrors.Is(err, gostorage.ErrObjectNotExist) {
+				return fmt.Errorf("deleting object %q: %w", attrs.Name, err)
+			}
 		}
 	}
 	if err := bkt.Delete(ctx); err != nil && !stderrors.Is(err, gostorage.ErrBucketNotExist) {
