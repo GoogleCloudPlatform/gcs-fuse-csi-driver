@@ -757,10 +757,6 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 		if attrs.Created.IsZero() || time.Since(attrs.Created) < staleACBucketAge {
 			continue
 		}
-		// HNS/ZB buckets need folder deletion and never use AnywhereCache.
-		if attrs.HierarchicalNamespace != nil && attrs.HierarchicalNamespace.Enabled {
-			continue
-		}
 		t.cleanupStaleACBucket(sweepCtx, gcsClient.Bucket(attrs.Name), attrs.Name)
 	}
 }
