@@ -785,6 +785,10 @@ func (t *gcsFuseCSIProfilesTestSuite) cleanupStaleAnywhereCacheBuckets(ctx conte
 	bktIter := gcsClient.Buckets(sweepCtx, project)
 	bktIter.Prefix = specs.ProfilesAnywhereCacheBucketPrefix
 	for {
+		if sweepCtx.Err() != nil {
+			framework.Logf("Stale AnywhereCache bucket cleanup timed out after %s, stopping sweep", staleACSweepTimeout)
+			break
+		}
 		attrs, err := bktIter.Next()
 		if err == iterator.Done {
 			break

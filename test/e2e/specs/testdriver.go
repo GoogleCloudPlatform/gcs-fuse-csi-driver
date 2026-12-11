@@ -245,16 +245,17 @@ func (n *GCSFuseCSITestDriver) CreateVolume(ctx context.Context, config *storage
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
 		case EnableKernelParamsPrefix:
 			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
-		case ProfilesOverrideAllOverridablePrefix:
+		case ProfilesOverrideAllOverridablePrefix, SharedMountProfilesPrefix:
 			prefix := ""
-			if os.Getenv(utils.TestWithAnywhereCacheEnvVar) == "true" && !n.EnableZB && !n.EnableHierarchicalNamespace {
+			if config.Prefix == ProfilesOverrideAllOverridablePrefix &&
+				os.Getenv(utils.TestWithAnywhereCacheEnvVar) == "true" &&
+				!n.EnableZB && !n.EnableHierarchicalNamespace {
 				prefix = ProfilesAnywhereCacheBucketPrefix
 			}
 			bucketName = n.createBucketWithPrefix(ctx, config.Framework.Namespace.Name, prefix)
-			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
-		case SharedMountProfilesPrefix:
-			bucketName = n.createBucket(ctx, config.Framework.Namespace.Name)
-			n.giveDriverAccessToBucketForProfiles(ctx, bucketName)
+			if err := n.giveDriverAccessToBucketForProfiles(ctx, bucketName); err != nil {
+				e2eframework.Failf("Failed to give driver access to bucket %q: %v", bucketName, err)
+			}
 		case ProfilesControllerCrashTestPrefix:
 			bucketName = gcsfuseCSIProfilesStaticBucket
 			// IAM policy is handled by the testdriver.go create bucket flow,
