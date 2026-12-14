@@ -90,3 +90,45 @@ func TestNonBlockingGRPCServerStopUnblocksWait(t *testing.T) {
 		})
 	}
 }
+
+func TestNonBlockingGRPCServerStopBeforeServing(t *testing.T) {
+	testCases := []struct {
+		name string
+		stop func(s NonBlockingGRPCServer)
+	}{
+		{
+			name: "graceful stop before serving",
+			stop: func(s NonBlockingGRPCServer) { s.Stop() },
+		},
+		{
+			name: "force stop before serving",
+			stop: func(s NonBlockingGRPCServer) { s.ForceStop() },
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sockPath := filepath.Join(t.TempDir(), "csi.sock")
+			endpoint := "unix:" + sockPath
+
+			s := NewNonBlockingGRPCServer()
+			s.Start(endpoint, newIdentityServer(nil), nil, nil, nil)
+
+			// No wait for readiness: a node that is already being removed sends
+			// SIGTERM while the server is still coming up.
+			tc.stop(s)
+
+			done := make(chan struct{})
+			go func() {
+				s.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Wait() did not return after %s", tc.name)
+			}
+		})
+	}
+}
