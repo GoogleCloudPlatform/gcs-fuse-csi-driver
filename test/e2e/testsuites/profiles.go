@@ -363,11 +363,7 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		if profilesV2 {
 			ginkgo.By("Verifying no bucket scan annotations were written in Profiles V2")
 			for _, vr := range l.volumeResourceList {
-				pv := getPV(vr.Pv.Name, ctx)
-				gomega.Expect(putil.PvAnnotationIntersection(pv, bucketScanAnnotations)).To(
-					gomega.BeEmpty(),
-					"PV %s should not have bucket scan annotations in Profiles V2", pv.Name,
-				)
+				verifyNoBucketScanAnnotations(getPV(vr.Pv.Name, ctx))
 			}
 		}
 
@@ -405,8 +401,7 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 					"Should find %q in recommendation log stdout with overrides", substr)
 			}
 			if profilesV2 {
-				var rec profiles.GCSFuseCSIRecommendationLog
-				gomega.Expect(json.Unmarshal([]byte(stdout), &rec)).To(gomega.Succeed(), "failed to parse recommendation log %q", stdout)
+				rec := parseV2RecommendationLog(stdout)
 				effectiveMemory := rec.InputSignals.NodeAllocatableMemoryBytes
 				if rec.InputSignals.ContainerLimitMemoryBytes > 0 && rec.InputSignals.ContainerLimitMemoryBytes < effectiveMemory {
 					effectiveMemory = rec.InputSignals.ContainerLimitMemoryBytes
@@ -417,18 +412,6 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 					gomega.Equal(expectedMemoryBudget),
 					"expected fuseBudgetMemoryBytes to use overridden fuseMemoryAllocatableFactor",
 				)
-				for _, removedField := range []string{
-					`"bucketTotalObjects"`,
-					`"bucketTotalDataSizeBytes"`,
-					`"bucketHNSEnabled"`,
-					`"requiredFileCacheBytes"`,
-					`"requiredMetadataStatCacheBytes"`,
-				} {
-					gomega.Expect(stdout).NotTo(
-						gomega.ContainSubstring(removedField),
-						"V2 recommendation log should not contain removed V1 scan field %s", removedField,
-					)
-				}
 			}
 		}
 		if !shouldTestAnywhereCache() {
@@ -448,6 +431,42 @@ func isProfilesV2(ctx context.Context, cs kubernetes.Interface) bool {
 	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get StorageClass %s", trainingProfile)
 	_, hasBucketScanTimeout := sc.Parameters[bucketScanTimeoutKey]
 	return !hasBucketScanTimeout
+}
+
+// verifyNoBucketScanAnnotations asserts that none of the V1 bucket scan
+// annotations are present on the PV.
+func verifyNoBucketScanAnnotations(pv *v1.PersistentVolume) {
+	ginkgo.GinkgoHelper()
+	gomega.Expect(putil.PvAnnotationIntersection(pv, bucketScanAnnotations)).To(
+		gomega.BeEmpty(),
+		"PV %s should not have bucket scan annotations in Profiles V2", pv.Name,
+	)
+}
+
+// parseV2RecommendationLog unmarshals a Profiles V2 GCSFuseCSIRecommendation
+// JSON log line and verifies that the removed V1 bucket scan fields are absent.
+func parseV2RecommendationLog(logLine string) profiles.GCSFuseCSIRecommendationLog {
+	ginkgo.GinkgoHelper()
+	var rec profiles.GCSFuseCSIRecommendationLog
+	gomega.Expect(json.Unmarshal([]byte(logLine), &rec)).To(gomega.Succeed(), "failed to parse recommendation log %q", logLine)
+	gomega.Expect(rec.InputSignals.BucketTotalObjects).To(gomega.BeNil(), "bucketTotalObjects should be nil in Profiles V2")
+	gomega.Expect(rec.InputSignals.BucketTotalDataSizeBytes).To(gomega.BeNil(), "bucketTotalDataSizeBytes should be nil in Profiles V2")
+	gomega.Expect(rec.InputSignals.BucketHNSEnabled).To(gomega.BeNil(), "bucketHNSEnabled should be nil in Profiles V2")
+	gomega.Expect(rec.InputSignals.RequiredFileCacheBytes).To(gomega.BeNil(), "requiredFileCacheBytes should be nil in Profiles V2")
+	gomega.Expect(rec.InputSignals.RequiredMetadataStatCacheBytes).To(gomega.BeNil(), "requiredMetadataStatCacheBytes should be nil in Profiles V2")
+	for _, removedField := range []string{
+		`"bucketTotalObjects"`,
+		`"bucketTotalDataSizeBytes"`,
+		`"bucketHNSEnabled"`,
+		`"requiredFileCacheBytes"`,
+		`"requiredMetadataStatCacheBytes"`,
+	} {
+		gomega.Expect(logLine).NotTo(
+			gomega.ContainSubstring(removedField),
+			"V2 recommendation log should not contain removed V1 scan field %s", removedField,
+		)
+	}
+	return rec
 }
 
 // shouldTestAnywhereCache reports whether the profiles tests should create and
