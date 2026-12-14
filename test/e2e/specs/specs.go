@@ -1237,6 +1237,10 @@ func (t *TestPod) SetLabels(labels map[string]string) {
 	}
 }
 
+func (t *TestPod) SetSchedulingGates(gates []corev1.PodSchedulingGate) {
+	t.pod.Spec.SchedulingGates = gates
+}
+
 func (t *TestPod) SetServiceAccount(sa string) {
 	t.pod.Spec.ServiceAccountName = sa
 }
