@@ -1126,6 +1126,9 @@ func (t *gcsFuseCSISharedMountTestSuite) DefineTests(driver storageframework.Tes
 		if !GCSFuseProfilesEnabled {
 			e2eskipper.Skipf("GCSFuse profiles are not enabled for this test run")
 		}
+		if isProfilesV2(ctx, f.ClientSet) {
+			e2eskipper.Skipf("Skipping shared mount profiles test when Profiles V2 is enabled because shared mount does not support Profiles V2")
+		}
 
 		init(1, specs.SharedMountProfilesPrefix)
 		defer cleanup()
