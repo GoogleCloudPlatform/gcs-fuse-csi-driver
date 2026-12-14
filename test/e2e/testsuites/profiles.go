@@ -19,6 +19,7 @@ package testsuites
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"local/test/e2e/specs"
 	"local/test/e2e/utils"
 
+	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
 	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	ginkgo "github.com/onsi/ginkgo/v2"
@@ -71,6 +73,9 @@ const (
 	bucketScanResyncPeriodKey       = "bucketScanResyncPeriod"
 	bucketScanTimeoutKey            = "bucketScanTimeout"
 	useBucketMetricsKey             = "useBucketMetrics"
+
+	v2MemoryAllocatableFactorOverride    = 0.5
+	v2MemoryAllocatableFactorOverrideStr = "0.5"
 
 	anywhereCacheBackoffDuration = 22 * time.Second
 	acBackoffFactor              = 1.2
@@ -403,6 +408,32 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 					gomega.ContainSubstring(substr),
 					"Should find %q in recommendation log stdout with overrides", substr)
 			}
+			if profilesV2 {
+				var rec profiles.GCSFuseCSIRecommendationLog
+				gomega.Expect(json.Unmarshal([]byte(stdout), &rec)).To(gomega.Succeed(), "failed to parse recommendation log %q", stdout)
+				effectiveMemory := rec.InputSignals.NodeAllocatableMemoryBytes
+				if rec.InputSignals.ContainerLimitMemoryBytes > 0 && rec.InputSignals.ContainerLimitMemoryBytes < effectiveMemory {
+					effectiveMemory = rec.InputSignals.ContainerLimitMemoryBytes
+				}
+				gomega.Expect(effectiveMemory).To(gomega.BeNumerically(">", 0), "effective memory should be positive")
+				expectedMemoryBudget := int64(float64(effectiveMemory) * v2MemoryAllocatableFactorOverride)
+				gomega.Expect(rec.InputSignals.FuseBudgetMemoryBytes).To(
+					gomega.Equal(expectedMemoryBudget),
+					"expected fuseBudgetMemoryBytes to use overridden fuseMemoryAllocatableFactor",
+				)
+				for _, removedField := range []string{
+					`"bucketTotalObjects"`,
+					`"bucketTotalDataSizeBytes"`,
+					`"bucketHNSEnabled"`,
+					`"requiredFileCacheBytes"`,
+					`"requiredMetadataStatCacheBytes"`,
+				} {
+					gomega.Expect(stdout).NotTo(
+						gomega.ContainSubstring(removedField),
+						"V2 recommendation log should not contain removed V1 scan field %s", removedField,
+					)
+				}
+			}
 		}
 		if !shouldTestAnywhereCache() {
 			return
@@ -593,7 +624,9 @@ func modifyPVForProfiles(testScenario string, pv *v1.PersistentVolume, sc string
 
 	switch testScenario {
 	case specs.ProfilesOverrideAllOverridablePrefix:
-		if !profilesV2 {
+		if profilesV2 {
+			va[fuseMemoryAllocatableFactorKey] = v2MemoryAllocatableFactorOverrideStr
+		} else {
 			// Modify Annotations.
 			annotations[putil.AnnotationNumObjects] = "40"
 			annotations[putil.AnnotationTotalSize] = "50"
