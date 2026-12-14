@@ -318,18 +318,14 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		init(profilesV2, specs.ProfilesOverrideAllOverridablePrefix)
 
 		if profilesV2 {
-			// On managed clusters, the mutating webhook rolls out separately from the
-			// CSI driver, so only require the injected StorageClass attribute in OSS runs.
-			if os.Getenv(specs.IsOSSEnvVar) == "true" {
-				ginkgo.By("Verifying webhook injected storage class name into PV volumeAttributes")
-				for _, vr := range l.volumeResourceList {
-					pv := getPV(vr.Pv.Name, ctx)
-					gomega.Expect(pv.Spec.CSI).NotTo(gomega.BeNil(), "PV %s should have CSI spec", pv.Name)
-					gomega.Expect(pv.Spec.CSI.VolumeAttributes).To(
-						gomega.HaveKeyWithValue(webhook.GcsfuseStorageClassNameVolumeAttribute, vr.Pv.Spec.StorageClassName),
-						"PV %s should have storage class name injected into volumeAttributes", pv.Name,
-					)
-				}
+			ginkgo.By("Verifying webhook injected storage class name into PV volumeAttributes")
+			for _, vr := range l.volumeResourceList {
+				pv := getPV(vr.Pv.Name, ctx)
+				gomega.Expect(pv.Spec.CSI).NotTo(gomega.BeNil(), "PV %s should have CSI spec", pv.Name)
+				gomega.Expect(pv.Spec.CSI.VolumeAttributes).To(
+					gomega.HaveKeyWithValue(webhook.GcsfuseStorageClassNameVolumeAttribute, vr.Pv.Spec.StorageClassName),
+					"PV %s should have storage class name injected into volumeAttributes", pv.Name,
+				)
 			}
 		} else {
 			for _, vr := range l.volumeResourceList {
