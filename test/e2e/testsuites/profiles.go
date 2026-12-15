@@ -76,6 +76,11 @@ const (
 
 	v2MemoryAllocatableFactorOverride    = 0.5
 	v2MemoryAllocatableFactorOverrideStr = "0.5"
+	v2MultiVolumeMemoryLimitMiB          = 512
+	v2MultiVolumeMemoryLimitAnnotation   = "512Mi"
+	v2DefaultMemoryAllocatableFactor     = 0.7
+	v2FiniteStatCacheOverrideMiB         = 50
+	scanOperationWarningReason           = "ScanOperationWarning"
 
 	anywhereCacheBackoffDuration = 22 * time.Second
 	acBackoffFactor              = 1.2
@@ -256,6 +261,7 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 			ginkgo.Skip("Skipping profiles controller crash test for managed, killing the managed controller is not a supported operation")
 		}
 		if isProfilesV2(ctx, f.ClientSet) {
+			// TODO(yaozile): Remove this V1-only test once Profiles V1 is removed.
 			ginkgo.Skip("Skipping bucket rescan test when Profiles V2 is enabled because V2 does not run bucket scans")
 		}
 
@@ -421,6 +427,207 @@ func (t *gcsFuseCSIProfilesTestSuite) DefineTests(driver storageframework.TestDr
 		t.validateAC(l.volumeResourceList, ctx)
 		klog.Infof("Successfully validated AnywhereCache creation for all profiles test")
 	})
+
+	ginkgo.It("should split metadata stat cache budget across profile volumes in a pod", func() {
+		if !isProfilesV2(ctx, f.ClientSet) {
+			ginkgo.Skip("Skipping multi-volume stat cache split test when Profiles V2 is not enabled")
+		}
+
+		ginkgo.DeferCleanup(cleanup)
+		l = local{}
+		l.config = driver.PrepareTest(ctx, f)
+		l.config.Prefix = specs.ForceNewBucketPrefix
+
+		type multiVolumeSpec struct {
+			name            string
+			sc              string // empty for a regular non-profile volume
+			hasOverride     bool
+			wantOverrideMiB int64
+		}
+		volSpecs := []multiVolumeSpec{
+			{name: "auto-training", sc: trainingProfile},
+			{name: "auto-checkpointing", sc: checkpointingProfile},
+			{name: "override-zero", sc: trainingProfile, hasOverride: true, wantOverrideMiB: 0},
+			{name: "override-finite", sc: trainingProfile, hasOverride: true, wantOverrideMiB: v2FiniteStatCacheOverrideMiB},
+			{name: "override-infinite", sc: trainingProfile, hasOverride: true, wantOverrideMiB: -1},
+			{name: "non-profile"},
+		}
+
+		ginkgo.By("Creating 5 profile volumes and 1 non-profile volume")
+		for i, vs := range volSpecs {
+			vr := storageframework.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{})
+			l.volumeResourceList = append(l.volumeResourceList, vr)
+			if vs.sc != "" {
+				var extraMO []string
+				if vs.hasOverride {
+					extraMO = []string{fmt.Sprintf("%s:%d", metadataStatCacheMaxSizeMiBMountOptionKey, vs.wantOverrideMiB)}
+				}
+				l.volumeResourceList[i] = redeployProfileVolume(ctx, f, vr, vs.sc, nil, extraMO)
+			}
+		}
+
+		ginkgo.By("Deploying a single pod with a fixed sidecar memory limit mounting all 6 volumes")
+		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		tPod.SetAnnotations(map[string]string{
+			"gke-gcsfuse/memory-request": v2MultiVolumeMemoryLimitAnnotation,
+			"gke-gcsfuse/memory-limit":   v2MultiVolumeMemoryLimitAnnotation,
+		})
+		for i, vs := range volSpecs {
+			tPod.SetupVolume(l.volumeResourceList[i], vs.name, fmt.Sprintf("/mnt/%s", vs.name), false)
+		}
+		tPod.Create(ctx)
+		defer tPod.Cleanup(ctx)
+		tPod.WaitForRunning(ctx)
+
+		ginkgo.By("Verifying no bucket scan annotations were written on profile PVs")
+		for i, vs := range volSpecs {
+			if vs.sc != "" {
+				verifyNoBucketScanAnnotations(getPV(l.volumeResourceList[i].Pv.Name, ctx))
+			}
+		}
+
+		ginkgo.By("Verifying R/W works on all 6 mounts")
+		for _, vs := range volSpecs {
+			mp := fmt.Sprintf("/mnt/%s", vs.name)
+			tPod.VerifyRWMount(f, mp)
+			tPod.VerifyWriteAndReadFile(f, mp+"/data", "hello world")
+		}
+
+		const mib = int64(1024 * 1024)
+		// Compute the expected split budget from the pinned 512Mi sidecar limit and the driver's
+		// default 0.7 fuseMemoryAllocatableFactor. Only finite positive stat-cache overrides
+		// (50 MiB) are subtracted; 0 and -1 overrides are not. The remaining budget is split evenly
+		// across the 2 auto-sized profile volumes.
+		memoryLimitBytes := int64(v2MultiVolumeMemoryLimitMiB) * mib
+		totalMemoryBudget := int64(float64(memoryLimitBytes) * v2DefaultMemoryAllocatableFactor)
+		finiteOverrideBytes := int64(v2FiniteStatCacheOverrideMiB) * mib
+		autoVolumeCount := 2
+		expectedSplitBytes := (totalMemoryBudget - finiteOverrideBytes) / int64(autoVolumeCount)
+		expectedSplitMiB := (expectedSplitBytes + mib - 1) / mib
+
+		ginkgo.By("Verifying per-volume V2 recommendation logs and infinite-override warnings")
+		for i, vs := range volSpecs {
+			pvName := l.volumeResourceList[i].Pv.Name
+			line, err := tPod.FindDriverLogLineContaining(gcsFuseCsiRecommendationLog, tPod.GetPodName(), fmt.Sprintf(`"pvName":"%s"`, pvName))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error while reading driver logs for PV %s", pvName)
+
+			if vs.sc == "" {
+				gomega.Expect(line).To(gomega.BeEmpty(), "non-profile PV %s should not emit a recommendation log", pvName)
+				continue
+			}
+
+			gomega.Expect(line).NotTo(gomega.BeEmpty(), "expected recommendation log for profile PV %s", pvName)
+			rec := parseV2RecommendationLog(line)
+			gomega.Expect(rec.Target.PodName).To(gomega.Equal(fmt.Sprintf("%s/%s", f.Namespace.Name, tPod.GetPodName())))
+			gomega.Expect(rec.Decision.FileCacheBytes).To(gomega.Equal(int64(0)), "expected 0 file cache for PV %s on CPU node", pvName)
+			gomega.Expect(rec.Decision.FileCacheMedium).To(gomega.BeEmpty(), "expected empty file cache medium for PV %s on CPU node", pvName)
+
+			if !vs.hasOverride {
+				gomega.Expect(rec.InputSignals.ContainerLimitMemoryBytes).To(gomega.Equal(memoryLimitBytes), "expected %dMiB sidecar limit for PV %s", v2MultiVolumeMemoryLimitMiB, pvName)
+				gomega.Expect(rec.InputSignals.StatCacheVolumeCount).NotTo(gomega.BeNil(), "expected statCacheVolumeCount for auto-sized PV %s", pvName)
+				gomega.Expect(*rec.InputSignals.StatCacheVolumeCount).To(gomega.Equal(autoVolumeCount), "expected statCacheVolumeCount=2 for PV %s", pvName)
+				gomega.Expect(rec.InputSignals.FuseBudgetMemoryBytes).To(gomega.Equal(expectedSplitBytes), "expected split memory budget for PV %s", pvName)
+				gomega.Expect(rec.Decision.MetadataStatCacheBytes).To(gomega.Equal(expectedSplitBytes), "expected split stat cache bytes for PV %s", pvName)
+
+				// Warning substring comes from SplitCacheBudgets in pkg/profiles/recommender.go.
+				warnLine, err := tPod.FindDriverLogLineContaining("has an infinite (-1) metadata stat cache override", pvName, tPod.GetPodName())
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error while checking infinite-override sibling warning for PV %s", pvName)
+				gomega.Expect(warnLine).NotTo(gomega.BeEmpty(), "expected infinite-override warning for auto-sized PV %s", pvName)
+			} else {
+				wantBytes := vs.wantOverrideMiB * mib
+				if vs.wantOverrideMiB == -1 {
+					wantBytes = -1
+				}
+				gomega.Expect(rec.Decision.MetadataStatCacheBytes).To(gomega.Equal(wantBytes), "expected overridden stat cache bytes for PV %s", pvName)
+				gomega.Expect(rec.InputSignals.StatCacheVolumeCount).To(gomega.BeNil(), "expected nil statCacheVolumeCount for overridden PV %s", pvName)
+
+				if vs.wantOverrideMiB == -1 {
+					// Warning substring comes from recommendCacheConfigsV2 in pkg/profiles/recommender.go.
+					warnLine, err := tPod.FindDriverLogLineContaining("Metadata stat cache size override is infinite (-1)", pvName, tPod.GetPodName())
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error while checking infinite-override warning for PV %s", pvName)
+					gomega.Expect(warnLine).NotTo(gomega.BeEmpty(), "expected infinite-override warning for PV %s", pvName)
+				}
+			}
+		}
+
+		ginkgo.By("Verifying sidecar mount options include split and overridden stat cache values")
+		sidecarLogs, err := tPod.GetSidecarLogs()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error while reading sidecar logs for pod %s", tPod.GetPodName())
+		for _, expectedOpt := range []string{
+			fmt.Sprintf("%s:%s", profileMountOptionKey, "aiml-training"),
+			fmt.Sprintf("%s:%s", profileMountOptionKey, "aiml-checkpointing"),
+			fmt.Sprintf("%s:%d", metadataStatCacheMaxSizeMiBMountOptionKey, expectedSplitMiB),
+			fmt.Sprintf("%s:%s", metadataStatCacheMaxSizeMiBMountOptionKey, "0"),
+			fmt.Sprintf("%s:%d", metadataStatCacheMaxSizeMiBMountOptionKey, v2FiniteStatCacheOverrideMiB),
+			fmt.Sprintf("%s:%s", metadataStatCacheMaxSizeMiBMountOptionKey, "-1"),
+		} {
+			gomega.Expect(sidecarLogs).To(
+				gomega.ContainSubstring(expectedOpt),
+				"expected mount option %q in sidecar logs", expectedOpt,
+			)
+		}
+	})
+
+	ginkgo.It("should remove legacy scheduling gate and warn on deprecated scan params", func() {
+		if !isProfilesV2(ctx, f.ClientSet) {
+			ginkgo.Skip("Skipping legacy scheduling gate and deprecated scan params test when Profiles V2 is not enabled")
+		}
+
+		ginkgo.DeferCleanup(cleanup)
+		l = local{}
+		l.config = driver.PrepareTest(ctx, f)
+		l.config.Prefix = specs.ForceNewBucketPrefix
+
+		ginkgo.By("Creating a V2 profile PV with deprecated bucket scan parameters")
+		vr := storageframework.CreateVolumeResource(ctx, driver, l.config, pattern, e2evolume.SizeRange{})
+		l.volumeResourceList = append(l.volumeResourceList, vr)
+		l.volumeResourceList[0] = redeployProfileVolume(ctx, f, vr, trainingProfile, map[string]string{
+			bucketScanTimeoutKey:      "5m",
+			bucketScanResyncPeriodKey: "24h",
+		}, nil)
+		pvName := l.volumeResourceList[0].Pv.Name
+
+		ginkgo.By("Creating a pod carrying the legacy V1 scheduling gate")
+		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		tPod.SetupVolume(l.volumeResourceList[0], volumeName, mountPath, false)
+		tPod.SetSchedulingGates([]v1.PodSchedulingGate{{Name: webhook.BucketScanPendingSchedulingGate}})
+		tPod.Create(ctx)
+		defer tPod.Cleanup(ctx)
+
+		ginkgo.By("Waiting for the V2 controller to remove the scheduling gate and the pod to run")
+		tPod.WaitForRunning(ctx)
+
+		pod, err := tPod.RefreshPod(ctx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get pod %s", tPod.GetPodName())
+		gomega.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty(), "expected legacy scheduling gate to be removed from pod %s", tPod.GetPodName())
+
+		ginkgo.By("Verifying one ScanOperationWarning event is emitted on the PV")
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			events, err := f.ClientSet.CoreV1().Events(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+				FieldSelector: fmt.Sprintf("involvedObject.kind=PersistentVolume,involvedObject.name=%s,reason=%s", pvName, scanOperationWarningReason),
+			})
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to list events for PV %s", pvName)
+			g.Expect(events.Items).To(gomega.HaveLen(1), "expected one %s event for PV %s", scanOperationWarningReason, pvName)
+			ev := events.Items[0]
+			g.Expect(ev.Type).To(gomega.Equal(v1.EventTypeWarning))
+			g.Expect(ev.Count).To(gomega.Equal(int32(1)), "expected deprecated scan params warning event count to be 1")
+			g.Expect(ev.Message).To(gomega.And(
+				gomega.ContainSubstring(bucketScanResyncPeriodKey),
+				gomega.ContainSubstring(bucketScanTimeoutKey),
+				gomega.ContainSubstring("deprecated"),
+			))
+		}).WithTimeout(retryTimeout).WithPolling(retryPolling).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying no bucket scan annotations were written and R/W works")
+		verifyNoBucketScanAnnotations(getPV(pvName, ctx))
+		tPod.VerifyRWMount(f, mountPath)
+		tPod.VerifyWriteAndReadFile(f, mountPath+"/data", "hello world")
+
+		stdout, err := tPod.FindDriverLogLineContaining(gcsFuseCsiRecommendationLog, tPod.GetPodName(), fmt.Sprintf(`"pvName":"%s"`, pvName))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "error while reading recommendation log for PV %s", pvName)
+		gomega.Expect(stdout).NotTo(gomega.BeEmpty(), "expected V2 recommendation log for PV %s", pvName)
+		parseV2RecommendationLog(stdout)
+	})
 }
 
 // isProfilesV2 checks whether the cluster's gcsfusecsi-training StorageClass
@@ -538,12 +745,9 @@ func killController(ctx context.Context, config *storageframework.PerTestConfig)
 // we let the framework create the resources, then delete them, modify the specs,
 // and recreate them with the desired profile-specific settings.
 func modifyAndRedeployPVCPVs(ctx context.Context, f *framework.Framework, testScenario string, config *storageframework.PerTestConfig, vr *storageframework.VolumeResource, profile string, profilesV2 bool) *storageframework.VolumeResource {
+	ginkgo.GinkgoHelper()
 	klog.Infof("Modifying PV and PVC for profile: %s, vr : %s", profile, vr.Pv.Spec.CSI.VolumeHandle)
-	cs := config.Framework.ClientSet
-	cs.CoreV1().PersistentVolumeClaims(config.Framework.Namespace.Name).Delete(ctx, vr.Pvc.Name, metav1.DeleteOptions{})
-	cs.CoreV1().PersistentVolumes().Delete(ctx, vr.Pv.Name, metav1.DeleteOptions{})
-	waitForPVCDeleted(cs, config.Framework.Namespace.Name, vr.Pvc.Name, ctx)
-	waitForPVDeleted(cs, vr.Pv.Name, ctx)
+	deletePVCPV(ctx, config.Framework.ClientSet, config.Framework.Namespace.Name, vr)
 
 	// Modify PV & PVC.
 	klog.Infof("pv annotations before %s", vr.Pv.Annotations)
@@ -551,16 +755,62 @@ func modifyAndRedeployPVCPVs(ctx context.Context, f *framework.Framework, testSc
 	klog.Infof("pv annotations after %s", vr.Pv.Annotations)
 	vr.Pvc = modifyPVCForProfiles(vr.Pvc, profile)
 
-	// Recreate PV & PVC.
+	return createAndBindPVCPV(ctx, f, vr)
+}
+
+// redeployProfileVolume recreates a pre-provisioned PV/PVC pair with the given
+// profile StorageClass, extra CSI volumeAttributes, and extra mountOptions.
+func redeployProfileVolume(ctx context.Context, f *framework.Framework, vr *storageframework.VolumeResource, sc string, extraVA map[string]string, extraMO []string) *storageframework.VolumeResource {
+	ginkgo.GinkgoHelper()
+	deletePVCPV(ctx, f.ClientSet, f.Namespace.Name, vr)
+
+	if vr.Pv.Spec.CSI.VolumeAttributes == nil {
+		vr.Pv.Spec.CSI.VolumeAttributes = map[string]string{}
+	}
+	for k, v := range extraVA {
+		vr.Pv.Spec.CSI.VolumeAttributes[k] = v
+	}
+	vr.Pv.Spec.MountOptions = append(vr.Pv.Spec.MountOptions, extraMO...)
+	vr.Pv.Spec.StorageClassName = sc
+	vr.Pv.Name += "-modified"
+	vr.Pv = sanitizeForRecreation(vr.Pv)
+	vr.Pvc = modifyPVCForProfiles(vr.Pvc, sc)
+
+	return createAndBindPVCPV(ctx, f, vr)
+}
+
+func deletePVCPV(ctx context.Context, cs kubernetes.Interface, namespace string, vr *storageframework.VolumeResource) {
+	ginkgo.GinkgoHelper()
+	gomega.Expect(cs.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, vr.Pvc.Name, metav1.DeleteOptions{})).To(gomega.Succeed())
+	gomega.Expect(cs.CoreV1().PersistentVolumes().Delete(ctx, vr.Pv.Name, metav1.DeleteOptions{})).To(gomega.Succeed())
+	gomega.Expect(waitForPVCDeleted(cs, namespace, vr.Pvc.Name, ctx)).To(gomega.Succeed())
+	gomega.Expect(waitForPVDeleted(cs, vr.Pv.Name, ctx)).To(gomega.Succeed())
+}
+
+// createAndBindPVCPV bidirectionally pre-binds and recreates a PV/PVC pair so
+// parallel specs sharing the same StorageClass cannot bind to each other's PV.
+func createAndBindPVCPV(ctx context.Context, f *framework.Framework, vr *storageframework.VolumeResource) *storageframework.VolumeResource {
+	ginkgo.GinkgoHelper()
+	cs := f.ClientSet
+	vr.Pv.Spec.ClaimRef = &v1.ObjectReference{
+		Kind:       "PersistentVolumeClaim",
+		APIVersion: "v1",
+		Namespace:  f.Namespace.Name,
+		Name:       vr.Pvc.Name,
+	}
+	vr.Pvc.Spec.VolumeName = vr.Pv.Name
+
 	newPv, err := cs.CoreV1().PersistentVolumes().Create(ctx, vr.Pv, metav1.CreateOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to recreate PV")
-	newPvc, err := cs.CoreV1().PersistentVolumeClaims(config.Framework.Namespace.Name).Create(ctx, vr.Pvc, metav1.CreateOptions{})
-	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to recreate PV")
+	newPvc, err := cs.CoreV1().PersistentVolumeClaims(f.Namespace.Name).Create(ctx, vr.Pvc, metav1.CreateOptions{})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to recreate PVC")
 	vr.Pv = newPv
 	vr.Pvc = newPvc
+	if vr.VolSource != nil && vr.VolSource.PersistentVolumeClaim != nil {
+		vr.VolSource.PersistentVolumeClaim.ClaimName = newPvc.Name
+	}
 
-	// Wait for Binding.
-	err = e2epv.WaitOnPVandPVC(ctx, f.ClientSet, f.Timeouts, f.Namespace.Name, vr.Pv, vr.Pvc)
+	err = e2epv.WaitOnPVandPVC(ctx, cs, f.Timeouts, f.Namespace.Name, vr.Pv, vr.Pvc)
 	framework.ExpectNoError(err, "PVC, PV failed to bind")
 	return vr
 }

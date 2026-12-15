@@ -25,11 +25,7 @@ mountOptions:
 parameters:
   skipCSIBucketAccessCheck: "true"
   gcsfuseMetadataPrefetchOnMount: "true"
-  fuseFileCacheMediumPriority: "gpu:ram|lssd,tpu:ram,general_purpose:ram|lssd"
-  fuseMemoryAllocatableFactor: "0.7"
-  fuseEphemeralStorageAllocatableFactor: "0.85"
-  bucketScanResyncPeriod: "168h"
-  bucketScanTimeout: "2m"
+  fuseFileCacheMediumPriority: "gpu:lssd"
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -41,7 +37,6 @@ provisioner: gcsfuse.csi.storage.gke.io
 mountOptions:
   - profile:aiml-serving
   - read_ahead_kb=131072
-  - file-cache:max-size-mb:0
   - read:enable-buffered-read:true
   - read:global-max-blocks:80
 parameters:
@@ -50,11 +45,6 @@ parameters:
   anywhereCacheTTL: "1h"
   skipCSIBucketAccessCheck: "true"
   gcsfuseMetadataPrefetchOnMount: "true"
-  fuseFileCacheMediumPriority: "gpu:ram|lssd,tpu:ram,general_purpose:ram|lssd"
-  fuseMemoryAllocatableFactor: "0.7"
-  fuseEphemeralStorageAllocatableFactor: "0.85"
-  bucketScanResyncPeriod: "168h"
-  bucketScanTimeout: "2m"
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -69,11 +59,6 @@ mountOptions:
 parameters:
   skipCSIBucketAccessCheck: "true"
   gcsfuseMetadataPrefetchOnMount: "true"
-  fuseFileCacheMediumPriority: "gpu:ram|lssd,tpu:ram,general_purpose:ram|lssd"
-  fuseMemoryAllocatableFactor: "0.7"
-  fuseEphemeralStorageAllocatableFactor: "0.85"
-  bucketScanResyncPeriod: "168h"
-  bucketScanTimeout: "2m"
 ---
 apiVersion: v1
 kind: ConfigMap

@@ -40,6 +40,7 @@ spec:
             - "--endpoint=unix:/csi/csi.sock"
             - "--controller=true"
             - "--enable-gcsfuse-profiles=true"
+            - "--enable-gcsfuse-profiles-v2=true"
             - "--leader-election=true"
             - "--driver-namespace=$(CLOUDSTORAGECSI_NAMESPACE)"
             - "--cluster-location=$(CLUSTER_LOCATION)"

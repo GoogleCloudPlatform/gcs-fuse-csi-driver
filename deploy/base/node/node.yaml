@@ -60,6 +60,7 @@ spec:
             - --enable-gcsfuse-kernel-params=true
             - --enable-gcsfuse-profiles=true
             - --enable-gcsfuse-profiles-internal=true
+            - --enable-gcsfuse-profiles-v2=true
             - --enable-cloud-profiler-for-driver=true
             - --enable-auto-gomemlimit=true
             - --auto-gomemlimit-ratio=0.95
