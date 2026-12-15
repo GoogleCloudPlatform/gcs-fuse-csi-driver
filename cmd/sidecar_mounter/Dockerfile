@@ -25,6 +25,7 @@ RUN GOARCH=$(echo $TARGETPLATFORM | cut -f2 -d '/') make sidecar-mounter BINDIR=
 
 # go/gke-releasing-policies#base-images
 # We use `gcr.io/distroless/base` because it includes glibc.
+# Do not backport major Debian upgrades (e.g., bookworm -> trixie) to all GKE release branches at once without soak and backport approval, even for CVE fixes.
 FROM gcr.io/distroless/base-debian13
 ARG TARGETPLATFORM
 
