@@ -23,6 +23,7 @@ ADD . .
 RUN GOARCH=$(echo $TARGETPLATFORM | cut -f2 -d '/') make metadata-prefetch BINDIR=/bin
 
 # Start from Kubernetes Debian base.
+# Do not backport major Debian upgrades (e.g., bookworm -> trixie) to all GKE release branches at once without soak and backport approval, even for CVE fixes.
 FROM gke.gcr.io/debian-base:trixie-v1.0.0-gke.2 AS debian
 # Install necessary dependencies
 RUN clean-install bash
