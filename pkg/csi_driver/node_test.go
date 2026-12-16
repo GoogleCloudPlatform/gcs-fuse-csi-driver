@@ -497,3 +497,80 @@ func TestNodePublishVolumeSymlinkedEmptyDirReturnsPermissionDenied(t *testing.T)
 		t.Errorf("NodePublishVolume() wrote through the symlink: %v", entries)
 	}
 }
+
+func TestNodePublishVolumeInvalidBucketName(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		volumeID      string
+		volumeContext map[string]string
+	}{
+		{
+			name:     "pv_short_flag",
+			volumeID: "-o",
+		},
+		{
+			name:     "pv_long_flag",
+			volumeID: "--target=/tmp",
+		},
+		{
+			name:     "pv_long_flag_skip_bucket_access_check",
+			volumeID: "--target=/tmp",
+			volumeContext: map[string]string{
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+			},
+		},
+		{
+			name:     "ephemeral_long_flag_skip_bucket_access_check",
+			volumeID: "csi-ephemeral-vol",
+			volumeContext: map[string]string{
+				VolumeContextKeyEphemeral:                util.TrueStr,
+				VolumeContextKeyBucketName:               "--target=/tmp",
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+			},
+		},
+		{
+			name:     "ephemeral_short_flag_with_path",
+			volumeID: "csi-ephemeral-vol",
+			volumeContext: map[string]string{
+				VolumeContextKeyEphemeral:                util.TrueStr,
+				VolumeContextKeyBucketName:               "-T/tmp/custom",
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+			},
+		},
+		{
+			name:     "ephemeral_uppercase",
+			volumeID: "csi-ephemeral-vol",
+			volumeContext: map[string]string{
+				VolumeContextKeyEphemeral:                util.TrueStr,
+				VolumeContextKeyBucketName:               "My-Bucket",
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			targetPath := filepath.Join(t.TempDir(), "var/lib/kubelet/pods/test-pod/volumes/kubernetes.io~csi/test-vol/mount")
+
+			testEnv := initTestNodeServer(t)
+			_, err := testEnv.ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+				VolumeId:         tc.volumeID,
+				TargetPath:       targetPath,
+				VolumeCapability: testVolumeCapability,
+				VolumeContext:    tc.volumeContext,
+			})
+			if err == nil {
+				t.Fatalf("NodePublishVolume(%q) = nil, want InvalidArgument error", tc.volumeID)
+			}
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("NodePublishVolume(%q) code = %v, want %v (err: %v)", tc.volumeID, got, codes.InvalidArgument, err)
+			}
+			if len(testEnv.fm.MountPoints) != 0 {
+				t.Errorf("NodePublishVolume(%q) created mounts %+v, want none", tc.volumeID, testEnv.fm.MountPoints)
+			}
+		})
+	}
+}

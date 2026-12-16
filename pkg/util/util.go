@@ -45,6 +45,11 @@ const (
 )
 
 var (
+	// validBucketNameRegex matches the Cloud Storage bucket naming rules
+	// (https://cloud.google.com/storage/docs/buckets#naming): 3-222 lowercase
+	// alphanumeric, '.', '_', or '-' characters starting and ending with a
+	// letter or digit.
+	validBucketNameRegex   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 	targetPathRegexp       = regexp.MustCompile(`/var/lib/kubelet/pods/(.*)/volumes/kubernetes\.io~csi/(.*)/mount`)
 	emptyReplacementRegexp = regexp.MustCompile(`kubernetes\.io~csi/(.*)/mount`)
 )
@@ -221,5 +226,31 @@ func CheckAndDeleteStaleFile(dirPath, fileName string) error {
 		return fmt.Errorf("failed to delete stale file %q: %w", filePath, err)
 	}
 
+	return nil
+}
+
+// ValidateBucketName checks that bucketName is either the dynamic-mount
+// sentinel "_" or conforms to the Cloud Storage bucket naming rules (3-222
+// characters of lowercase letters, digits, hyphens, underscores, or dots;
+// starting and ending with a letter or digit; at most 63 characters when no
+// dots are present, or 1-63 characters per dot-separated component).
+func ValidateBucketName(bucketName string) error {
+	if bucketName == "_" {
+		return nil
+	}
+	if !validBucketNameRegex.MatchString(bucketName) {
+		return fmt.Errorf("invalid GCS bucket name %q: must be %q or 3-222 characters of lowercase letters, digits, hyphens, underscores, or dots, starting and ending with a letter or digit", bucketName, "_")
+	}
+	if !strings.Contains(bucketName, ".") {
+		if len(bucketName) > 63 {
+			return fmt.Errorf("invalid GCS bucket name %q: names without dots must be at most 63 characters", bucketName)
+		}
+		return nil
+	}
+	for _, label := range strings.Split(bucketName, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("invalid GCS bucket name %q: dot-separated components must be 1-63 characters", bucketName)
+		}
+	}
 	return nil
 }

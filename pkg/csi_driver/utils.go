@@ -290,6 +290,22 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 	return fuseMountOptions, userSpecifiedIdentityProvider, skipCSIBucketAccessCheck, disableMetricsCollection, optInHostnetworkKSA, nil
 }
 
+// extractAndValidateBucketName resolves the GCS bucket name from volumeID or
+// ephemeral volumeContext and validates it against Cloud Storage naming rules.
+func extractAndValidateBucketName(volumeID string, vc map[string]string) (string, error) {
+	bucketName := parseVolumeID(volumeID)
+	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
+		bucketName = vc[VolumeContextKeyBucketName]
+		if len(bucketName) == 0 {
+			return "", fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
+		}
+	}
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return "", err
+	}
+	return bucketName, nil
+}
+
 // parseRequestArguments parses arguments from given NodePublishVolumeRequest.
 func parseRequestArguments(req *csi.NodePublishVolumeRequest) (string, string, string, []string, bool, bool, bool, error) {
 	targetPath := req.GetTargetPath()
@@ -298,12 +314,9 @@ func parseRequestArguments(req *csi.NodePublishVolumeRequest) (string, string, s
 	}
 
 	vc := req.GetVolumeContext()
-	bucketName := parseVolumeID(req.GetVolumeId())
-	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
-		bucketName = vc[VolumeContextKeyBucketName]
-		if len(bucketName) == 0 {
-			return "", "", "", nil, false, false, false, fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
-		}
+	bucketName, err := extractAndValidateBucketName(req.GetVolumeId(), vc)
+	if err != nil {
+		return "", "", "", nil, false, false, false, err
 	}
 	fuseMountOptions := []string{}
 	if req.GetReadonly() {
