@@ -82,10 +82,6 @@ var (
 	// GCSFuse kernel params feature.
 	enableGCSFuseKernelParams = flag.Bool("enable-gcsfuse-kernel-params", false, "Enable gcsfuse kernel params feature.")
 
-	// GCSFuse shared mount flags.
-	enableSharedMount        = flag.Bool("enable-shared-mount", false, "Enable the shared mount feature.")
-	allowCustomMounterImages = flag.Bool("allow-custom-mounter-images", false, "Allow arbitrary non-GKE-managed images to be used for mounter pods.")
-
 	// GCSFuse profiles flags.
 	enableGCSFuseProfiles         = flag.Bool("enable-gcsfuse-profiles", false, "Enable the gcsfuse profiles feature.")
 	enableGCSFuseProfilesV2       = flag.Bool("enable-gcsfuse-profiles-v2", false, "Enable gcsfuse profiles V2, which sizes caches from node resources and does not scan buckets. Only takes effect when enable-gcsfuse-profiles is true.")
@@ -205,7 +201,7 @@ func main() {
 		}()
 	}
 
-	clientset, err := clientset.New(*kubeconfigPath, *informerResyncDurationSec, *runController, *kubeAPIBurst, *kubeAPIQPS, *enableGCSFuseProfiles, *enableSharedMount)
+	clientset, err := clientset.New(*kubeconfigPath, *informerResyncDurationSec, *runController, *kubeAPIBurst, *kubeAPIQPS, *enableGCSFuseProfiles, false)
 	if err != nil {
 		klog.Fatalf("Failed to configure k8s client: %v", err)
 	}
@@ -260,10 +256,10 @@ func main() {
 			AutoGoMemLimitRatio:  *autoGoMemLimitRatio,
 		},
 		SharedMountOptions: &driver.SharedMountOptions{
-			Enabled:                  *enableSharedMount,
+			Enabled:                  false,
 			FuseSocketDir:            *fuseSocketDir,
 			DriverNamespace:          *driverNamespace,
-			AllowCustomMounterImages: *allowCustomMounterImages,
+			AllowCustomMounterImages: false,
 			EmptyDirBasePath: func(podUID string) string {
 				return filepath.Join(util.KubeletDir, "pods", podUID, "volumes", "kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
 			},
@@ -319,17 +315,13 @@ func main() {
 			}
 			featureOptions.FeatureGCSFuseProfiles.Scanner = s
 		}
-		if *enableSharedMount || *enableGCSFuseProfiles {
+		if *enableGCSFuseProfiles {
 			clientset.ConfigurePVLister(ctx, pvEventHandlerFuncs)
 			clientset.ConfigurePodLister(ctx, "", podEventHandlerFuncs)
-			// Only shared mount and V1 syncPod look up PVCs on the controller.
-			if *enableSharedMount || !*enableGCSFuseProfilesV2 {
+			// Only V1 syncPod looks up PVCs on the controller.
+			if !*enableGCSFuseProfilesV2 {
 				clientset.ConfigurePVCLister(ctx)
 			}
-		}
-		if *enableSharedMount {
-			clientset.ConfigurePodTemplateLister(ctx)
-			clientset.ConfigureConfigMapLister(ctx, *driverNamespace)
 		}
 	}
 
