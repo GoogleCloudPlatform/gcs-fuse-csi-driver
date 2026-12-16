@@ -174,6 +174,15 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 		klog.Errorf("failed to unlink socket %q: %v", sp, err)
 	}
 
+	var success bool
+	defer func() {
+		if !success && fd >= 0 {
+			if closeErr := syscall.Close(fd); closeErr != nil {
+				klog.Errorf("failed to close file descriptor %d: %v", fd, closeErr)
+			}
+		}
+	}()
+
 	mc.FileDescriptor = fd
 
 	if err := json.Unmarshal(msg, &mc); err != nil {
@@ -188,7 +197,6 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 		return nil
 	}
 	if err := util.ValidateBucketName(mc.BucketName); err != nil {
-		syscall.Close(fd)
 		mc.ErrWriter.WriteMsg(fmt.Sprintf("invalid bucket name: %v", err))
 
 		return nil
@@ -202,6 +210,7 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 		return nil
 	}
 
+	success = true
 	return &mc
 }
 
