@@ -300,14 +300,27 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 	return fuseMountOptions, userSpecifiedIdentityProvider, skipCSIBucketAccessCheck, disableMetricsCollection, optInHostnetworkKSA, enableCloudProfilerForSidecar, nil
 }
 
-// parseRequestArguments parses arguments from given NodePublishVolumeRequest.
-func parseRequestArguments(req *csi.NodePublishVolumeRequest, vc map[string]string) (string, string, []string, bool, bool, bool, bool, error) {
-	bucketName := util.ParseVolumeID(req.GetVolumeId())
+// extractAndValidateBucketName resolves the GCS bucket name from volumeID or
+// ephemeral volumeContext and validates it against Cloud Storage naming rules.
+func extractAndValidateBucketName(volumeID string, vc map[string]string) (string, error) {
+	bucketName := util.ParseVolumeID(volumeID)
 	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
 		bucketName = vc[VolumeContextKeyBucketName]
 		if len(bucketName) == 0 {
-			return "", "", nil, false, false, false, false, fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
+			return "", fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
 		}
+	}
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return "", err
+	}
+	return bucketName, nil
+}
+
+// parseRequestArguments parses arguments from given NodePublishVolumeRequest.
+func parseRequestArguments(req *csi.NodePublishVolumeRequest, vc map[string]string) (string, string, []string, bool, bool, bool, bool, error) {
+	bucketName, err := extractAndValidateBucketName(req.GetVolumeId(), vc)
+	if err != nil {
+		return "", "", nil, false, false, false, false, err
 	}
 	fuseMountOptions := []string{}
 	if req.GetReadonly() {
