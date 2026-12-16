@@ -28,6 +28,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
@@ -37,6 +38,7 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/mount-utils"
 )
 
 func TestCleanupSocketSymlinkBypass(t *testing.T) {
@@ -527,6 +529,111 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 			m.profileMu.Unlock()
 			if remaining != 0 {
 				t.Errorf("expected podProfiles map to be empty after listeners exit, got %d entries", remaining)
+			}
+		})
+	}
+}
+
+type spyForceMounter struct {
+	*mount.FakeMounter
+	mountCalled bool
+}
+
+func (s *spyForceMounter) MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype string, options, sensitiveOptions, mountFlags []string) error {
+	s.mountCalled = true
+	return s.FakeMounter.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, options, sensitiveOptions, mountFlags)
+}
+
+func (s *spyForceMounter) UnmountWithForce(target string, _ time.Duration) error {
+	return s.FakeMounter.Unmount(target)
+}
+
+func TestMounterMountValidation(t *testing.T) {
+	t.Parallel()
+
+	const validTarget = "/var/lib/kubelet/pods/test-pod/volumes/kubernetes.io~csi/test-vol/mount"
+
+	testCases := []struct {
+		name   string
+		source string
+		target string
+	}{
+		{name: "empty_source", source: "", target: validTarget},
+		{name: "source_short_flag", source: "-o", target: validTarget},
+		{name: "source_long_flag", source: "--target=/tmp", target: validTarget},
+		{name: "source_short_flag_with_path", source: "-T/tmp/custom", target: validTarget},
+		{name: "source_uppercase", source: "My-Bucket", target: validTarget},
+		{name: "source_path_separator", source: "bucket/sub", target: validTarget},
+		{name: "source_colon_suffix", source: "my-bucket:12345", target: validTarget},
+		{name: "source_too_short", source: "ab", target: validTarget},
+		{name: "empty_target", source: "my-bucket", target: ""},
+		{name: "relative_target", source: "my-bucket", target: "relative/mount"},
+		{name: "dot_relative_target", source: "my-bucket", target: "./mount"},
+		{name: "flag_like_target", source: "my-bucket", target: "--target=/tmp"},
+		{name: "short_flag_target_with_dynamic_source", source: "_", target: "-a"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			spy := &spyForceMounter{FakeMounter: mount.NewFakeMounter(nil)}
+			m := &Mounter{MounterForceUnmounter: spy}
+
+			if err := m.Mount(tc.source, tc.target, "fuse", nil); err == nil {
+				t.Errorf("Mount(%q, %q) = nil, want non-nil error", tc.source, tc.target)
+			}
+			if spy.mountCalled {
+				t.Errorf("Mount(%q, %q) invoked underlying mount binary, want rejected before mount", tc.source, tc.target)
+			}
+
+			spy.mountCalled = false
+			if err := m.MountWithProfile(tc.source, tc.target, "fuse", nil, nil); err == nil {
+				t.Errorf("MountWithProfile(%q, %q) = nil, want non-nil error", tc.source, tc.target)
+			}
+			if spy.mountCalled {
+				t.Errorf("MountWithProfile(%q, %q) invoked underlying mount binary, want rejected before mount", tc.source, tc.target)
+			}
+		})
+	}
+}
+
+func TestMounterMountWithProfileRejectsInvalidInputs(t *testing.T) {
+	t.Parallel()
+
+	const validTarget = "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/test-vol/mount"
+
+	testCases := []struct {
+		name   string
+		source string
+		target string
+	}{
+		{name: "invalid_source_flag", source: "--target=/tmp", target: validTarget},
+		{name: "invalid_source_colon_suffix", source: "my-bucket:12345", target: validTarget},
+		{name: "invalid_target_relative", source: "my-bucket", target: "relative/mount"},
+		{name: "invalid_target_flag", source: "my-bucket", target: "-a"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			profile, opts := newTestV2Profile(t, "test-vol", "region", "200Mi")
+			if !profile.NeedsPodCacheTracking() {
+				t.Fatal("newTestV2Profile() produced profile with NeedsPodCacheTracking() == false, want true")
+			}
+
+			spy := &spyForceMounter{FakeMounter: mount.NewFakeMounter(nil)}
+			m := &Mounter{MounterForceUnmounter: spy}
+
+			if err := m.MountWithProfile(tc.source, tc.target, "fuse", opts, profile); err == nil {
+				t.Errorf("MountWithProfile(%q, %q) = nil, want non-nil error", tc.source, tc.target)
+			}
+			if spy.mountCalled {
+				t.Errorf("MountWithProfile(%q, %q) invoked underlying mount binary, want rejected before mount", tc.source, tc.target)
+			}
+			if len(m.podProfiles) != 0 {
+				t.Errorf("MountWithProfile(%q, %q) recorded podProfiles %+v, want empty", tc.source, tc.target, m.podProfiles)
 			}
 		})
 	}
