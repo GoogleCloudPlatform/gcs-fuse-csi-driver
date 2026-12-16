@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -565,6 +566,12 @@ func (t *TestPod) VerifyReadFile(f *framework.Framework, filePath, expectedConte
 	escapedContent := strings.ReplaceAll(expectedContent, "'", "'\\''")
 	// Use `grep -F` for fixed string matching so that a pattern like "foo.bar" does not match "foo-bar" or "foo1bar", because `.` matches any single character in regex.
 	t.VerifyExecInPodSucceed(f, TesterContainerName, fmt.Sprintf("grep -F '%s' %s", escapedContent, filePath))
+}
+
+// VerifyWriteAndDeleteAccess verifies that the pod can write and delete a temporary file at mountPath.
+func (t *TestPod) VerifyWriteAndDeleteAccess(f *framework.Framework, mountPath string) {
+	probeFile := path.Join(mountPath, fmt.Sprintf(".write-probe-%s", t.pod.Name))
+	t.VerifyExecInPodSucceed(f, TesterContainerName, fmt.Sprintf("echo ok > %q && rm -f %q", probeFile, probeFile))
 }
 
 // ExecCommandInContainerWithFullOutputWithRetry executes a command in a target pod and retries with gradual back until timeout(10 min) or success.
