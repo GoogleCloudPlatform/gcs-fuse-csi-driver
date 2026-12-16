@@ -80,7 +80,13 @@ func New(mounterPath string) *Mounter {
 }
 
 func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
+	if mc == nil {
+		return errors.New("mount config cannot be nil")
+	}
 	mc.EnsureErrWriter()
+	if err := util.ValidateBucketName(mc.BucketName); err != nil {
+		return fmt.Errorf("invalid bucket name: %w", err)
+	}
 	// Start the token server for HostNetwork enabled pods.
 	// For managed sidecar, the token server identity provider is only populated when host network pod ksa feature is opted in.
 	var tokenSource oauth2.TokenSource
@@ -207,6 +213,9 @@ func (m *Mounter) MountToNode(ctx context.Context, mountServerContext context.Co
 	}
 	if mc.SharedMountPoint == "" {
 		return status.Error(codes.Internal, "shared mount point cannot be empty")
+	}
+	if err := util.ValidateBucketName(mc.BucketName); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid bucket name: %v", err)
 	}
 	mc.EnsureErrWriter()
 
@@ -348,8 +357,9 @@ func (m *Mounter) prepareMountCommand(ctx context.Context, mc *MountConfig, moun
 		args = append(args, fmt.Sprintf("--%s", arg))
 	}
 
-	args = append(args, mc.BucketName)
-	args = append(args, mountPoint)
+	// Terminate flag parsing before positional arguments so neither bucketName
+	// nor mountPoint can be interpreted as a CLI flag by gcsfuse.
+	args = append(args, "--", mc.BucketName, mountPoint)
 	cmdName := m.mounterPath
 	if mc.GcsFuseNumaNode >= 0 && numactlAllowed(ctx, mc.GcsFuseNumaNode) {
 		// A nonnegative numa node has been calculated by the csi driver by looking at network

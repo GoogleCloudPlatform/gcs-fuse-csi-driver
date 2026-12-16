@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -113,6 +114,17 @@ func needsDeferredSplit(profile *profiles.ProfileConfig) bool {
 func (m *Mounter) mount(source string, target string, fstype string, options []string, profile *profiles.ProfileConfig) error {
 	m.mux.Lock()
 	defer m.mux.Unlock()
+
+	// Validate source (bucket name) and target before invoking mount(8):
+	// k8s.io/mount-utils places mountFlags before -t/-o rather than emitting a "--"
+	// end-of-options separator before positional arguments, so rejecting invalid
+	// bucket names and leading '-' prevents mount(8) option injection.
+	if err := util.ValidateBucketName(source); err != nil {
+		return fmt.Errorf("invalid bucket name: %w", err)
+	}
+	if strings.HasPrefix(target, "-") {
+		return fmt.Errorf("invalid mount target %q: must not start with '-'", target)
+	}
 
 	csiMountOptions, sidecarMountOptions, sysfsBDI, fuseMaxPagesLimit, err := util.PrepareSidecarMountOptions(options)
 	if err != nil {

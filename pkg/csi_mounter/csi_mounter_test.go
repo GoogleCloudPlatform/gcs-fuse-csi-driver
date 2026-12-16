@@ -28,6 +28,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles"
@@ -37,6 +38,7 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/mount-utils"
 )
 
 func TestCleanupSocketSymlinkBypass(t *testing.T) {
@@ -527,6 +529,71 @@ func TestStartAcceptConnProfileCacheSplit(t *testing.T) {
 			m.profileMu.Unlock()
 			if remaining != 0 {
 				t.Errorf("expected podProfiles map to be empty after listeners exit, got %d entries", remaining)
+			}
+		})
+	}
+}
+
+type recordingForceMounter struct {
+	*mount.FakeMounter
+	mountCalls int
+}
+
+func (r *recordingForceMounter) MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype string, options, sensitiveOptions, mountFlags []string) error {
+	r.mountCalls++
+	return r.FakeMounter.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, options, sensitiveOptions, mountFlags)
+}
+
+func (r *recordingForceMounter) UnmountWithForce(target string, _ time.Duration) error {
+	return r.FakeMounter.Unmount(target)
+}
+
+func TestMountRejectsInvalidSourceAndTarget(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		source string
+		target string
+	}{
+		{
+			name:   "rejects mount --target flag as source",
+			source: "--target=/var/lib/kubelet/pods/victim-uid/volumes/kubernetes.io~csi/vol/mount",
+			target: "/var/lib/kubelet/pods/attacker-uid/volumes/kubernetes.io~csi/vol/mount",
+		},
+		{
+			name:   "rejects gcsfuse --key-file flag as source",
+			source: "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+			target: "/var/lib/kubelet/pods/attacker-uid/volumes/kubernetes.io~csi/vol/mount",
+		},
+		{
+			name:   "rejects single-dash flag as source",
+			source: "-o",
+			target: "/var/lib/kubelet/pods/attacker-uid/volumes/kubernetes.io~csi/vol/mount",
+		},
+		{
+			name:   "rejects empty source",
+			source: "",
+			target: "/var/lib/kubelet/pods/attacker-uid/volumes/kubernetes.io~csi/vol/mount",
+		},
+		{
+			name:   "rejects target starting with dash",
+			source: "valid-bucket",
+			target: "--bind",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := &recordingForceMounter{FakeMounter: mount.NewFakeMounter(nil)}
+			m := &Mounter{MounterForceUnmounter: rec}
+
+			if err := m.Mount(tc.source, tc.target, "fuse", nil); err == nil {
+				t.Fatalf("Mount(%q, %q) succeeded, want error", tc.source, tc.target)
+			}
+			if rec.mountCalls != 0 {
+				t.Errorf("underlying mounter invoked %d times on invalid input, want 0", rec.mountCalls)
 			}
 		})
 	}

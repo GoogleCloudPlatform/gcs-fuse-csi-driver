@@ -59,9 +59,14 @@ func (ms *MounterServer) Mount(ctx context.Context, req *mounter.MountRequest) (
 		return nil, status.Error(codes.Internal, "mount point cannot be empty")
 	}
 
+	bucketName := util.ParseVolumeID(req.GetVolumeId())
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid bucket name: %v", err)
+	}
+
 	mc := MountConfig{
 		VolumeName:          req.GetVolumeId(), // Set VolumeName to VolumeId for logging purposes.
-		BucketName:          util.ParseVolumeID(req.GetVolumeId()),
+		BucketName:          bucketName,
 		Options:             req.GetMountOptions(),
 		SharedMountPoint:    req.GetMountPoint(),
 		TempDir:             ms.tmpDir,

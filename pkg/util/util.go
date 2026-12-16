@@ -107,6 +107,7 @@ const (
 
 var (
 	volumeIDRegEx            = regexp.MustCompile(`:.*$`)
+	validBucketNameRegex     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 	targetPathRegexp         = regexp.MustCompile(`/var/lib/kubelet/pods/(.*)/volumes/kubernetes\.io~csi/(.*)/mount`)
 	emptyReplacementRegexp   = regexp.MustCompile(`kubernetes\.io~csi/(.*)/mount`)
 	gkeIdentityProviderRegex = regexp.MustCompile(
@@ -319,6 +320,32 @@ func FetchK8sTokenFromFile(tokenPath string) (string, error) {
 // skipping mounts of volumes with the same volume handle, which can cause the pod to be stuck in container creation.
 func ParseVolumeID(bucketHandle string) string {
 	return volumeIDRegEx.ReplaceAllString(bucketHandle, "")
+}
+
+// ValidateBucketName validates that bucketName is either the dynamic-mount sentinel "_"
+// or conforms to the GCS bucket naming grammar (3-222 chars of [a-z0-9._-], starting and
+// ending with [a-z0-9]; <=63 chars when no dots are present, or dot-separated components
+// of 1-63 chars each). Rejecting values starting with '-' also prevents argument injection
+// into mount(8) and gcsfuse.
+func ValidateBucketName(bucketName string) error {
+	if bucketName == "_" {
+		return nil
+	}
+	if !validBucketNameRegex.MatchString(bucketName) {
+		return fmt.Errorf("invalid GCS bucket name %q: must be \"_\" or 3-222 characters of lowercase letters, digits, hyphens, underscores, or dots, starting and ending with a letter or digit", bucketName)
+	}
+	if !strings.Contains(bucketName, ".") {
+		if len(bucketName) > 63 {
+			return fmt.Errorf("invalid GCS bucket name %q: names without dots must be at most 63 characters", bucketName)
+		}
+		return nil
+	}
+	for _, label := range strings.Split(bucketName, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("invalid GCS bucket name %q: dot-separated components must be 1-63 characters", bucketName)
+		}
+	}
+	return nil
 }
 
 func GetZonesForALocation(ctx context.Context, projectNumber string, computeService *compute.Service, location string) ([]string, error) {

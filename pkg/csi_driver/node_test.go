@@ -6812,3 +6812,74 @@ func TestNodePublishVolumeProfilesV2CacheSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestNodePublishVolumeRejectsInvalidBucketName(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		volumeID string
+		vc       map[string]string
+	}{
+		{
+			name:     "ephemeral volume with mount --target flag injection",
+			volumeID: "csi-ephemeral-vol",
+			vc: map[string]string{
+				VolumeContextKeyPodName:                  "test-pod",
+				VolumeContextKeyPodNamespace:             "test-ns",
+				VolumeContextKeyEphemeral:                util.TrueStr,
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+				VolumeContextKeyBucketName:               "--target=/var/lib/kubelet/pods/victim-uid/volumes/kubernetes.io~csi/vol/mount",
+			},
+		},
+		{
+			name:     "ephemeral volume with gcsfuse --key-file flag injection",
+			volumeID: "csi-ephemeral-vol",
+			vc: map[string]string{
+				VolumeContextKeyPodName:                  "test-pod",
+				VolumeContextKeyPodNamespace:             "test-ns",
+				VolumeContextKeyEphemeral:                util.TrueStr,
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+				VolumeContextKeyBucketName:               "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+			},
+		},
+		{
+			name:     "static PV with flag-like volume ID",
+			volumeID: "--log-file=/tmp/overwrite",
+			vc: map[string]string{
+				VolumeContextKeyPodName:                  "test-pod",
+				VolumeContextKeyPodNamespace:             "test-ns",
+				VolumeContextKeySkipCSIBucketAccessCheck: util.TrueStr,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fakeClient := clientset.NewFakeClientset()
+			fakeClient.CreatePod(clientset.FakePodConfig{Name: "test-pod", Namespace: "test-ns"})
+			recMounter := &recordingProfileMounter{FakeMounter: mount.NewFakeMounter([]mount.MountPoint{})}
+			driver := initTestDriverWithCustomNodeServer(t, recMounter.FakeMounter, fakeClient, false)
+			ns := newNodeServer(driver, recMounter).(*nodeServer)
+
+			targetPath := filepath.Join(t.TempDir(), "var/lib/kubelet/pods/test-pod-uid/volumes/kubernetes.io~csi/node-publish/mount")
+			_, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId:         tc.volumeID,
+				TargetPath:       targetPath,
+				VolumeCapability: testVolumeCapability,
+				VolumeContext:    tc.vc,
+			})
+			if err == nil {
+				t.Fatalf("NodePublishVolume() succeeded for invalid bucket, want InvalidArgument error")
+			}
+			if st, ok := status.FromError(err); !ok || st.Code() != codes.InvalidArgument {
+				t.Errorf("NodePublishVolume() error code = %v, want %v (err=%v)", st.Code(), codes.InvalidArgument, err)
+			}
+			if recMounter.mountCalls != 0 || recMounter.profileMountCalls != 0 {
+				t.Errorf("expected 0 mount calls on rejected bucket name, got mountCalls=%d profileMountCalls=%d", recMounter.mountCalls, recMounter.profileMountCalls)
+			}
+		})
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -493,6 +494,62 @@ func TestRemoveBucketSuffixIfPresentAndReturnVolumeId(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestValidateBucketName(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		bucketName string
+		wantErr    bool
+	}{
+		{name: "dynamic mount sentinel", bucketName: "_"},
+		{name: "minimum length 3", bucketName: "abc"},
+		{name: "standard hyphenated", bucketName: "my-test-bucket-123"},
+		{name: "underscores inside", bucketName: "my_test_bucket"},
+		{name: "dotted domain bucket", bucketName: "my.example.bucket.com"},
+		{name: "max length 63 without dots", bucketName: strings.Repeat("a", 63)},
+		{name: "max length 222 with dots", bucketName: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 30)},
+		{name: "empty", bucketName: "", wantErr: true},
+		{name: "too short 1 char", bucketName: "a", wantErr: true},
+		{name: "too short 2 chars", bucketName: "ab", wantErr: true},
+		{name: "single dash", bucketName: "-", wantErr: true},
+		{name: "double dash", bucketName: "--", wantErr: true},
+		{name: "key-file flag injection", bucketName: "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token", wantErr: true},
+		{name: "mount target flag injection", bucketName: "--target=/var/lib/kubelet/pods/uid/volumes/kubernetes.io~csi/vol/mount", wantErr: true},
+		{name: "token-url flag injection", bucketName: "--token-url=http://169.254.169.254", wantErr: true},
+		{name: "log-file flag injection", bucketName: "--log-file=/tmp/pwn", wantErr: true},
+		{name: "short flag -o", bucketName: "-o", wantErr: true},
+		{name: "leading hyphen", bucketName: "-bucket", wantErr: true},
+		{name: "trailing hyphen", bucketName: "bucket-", wantErr: true},
+		{name: "leading underscore", bucketName: "_bucket", wantErr: true},
+		{name: "trailing underscore", bucketName: "bucket_", wantErr: true},
+		{name: "double underscore", bucketName: "__", wantErr: true},
+		{name: "leading dot", bucketName: ".bucket", wantErr: true},
+		{name: "trailing dot", bucketName: "bucket.", wantErr: true},
+		{name: "consecutive dots", bucketName: "my..bucket", wantErr: true},
+		{name: "uppercase letters", bucketName: "My-Bucket", wantErr: true},
+		{name: "path slash", bucketName: "my/bucket", wantErr: true},
+		{name: "whitespace", bucketName: "my bucket", wantErr: true},
+		{name: "newline injection", bucketName: "my-bucket\n--flag", wantErr: true},
+		{name: "64 chars without dots", bucketName: strings.Repeat("a", 64), wantErr: true},
+		{name: "223 chars with dots", bucketName: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 31), wantErr: true},
+		{name: "dot component over 63 chars", bucketName: strings.Repeat("a", 64) + ".com", wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateBucketName(tc.bucketName)
+			if tc.wantErr && err == nil {
+				t.Errorf("ValidateBucketName(%q) = nil, want error", tc.bucketName)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("ValidateBucketName(%q) = %v, want nil", tc.bucketName, err)
+			}
+		})
+	}
 }
 
 func TestIsGKEIdentityProvider(t *testing.T) {

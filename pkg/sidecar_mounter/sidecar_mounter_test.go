@@ -261,7 +261,7 @@ func TestPrepareMountCommand(t *testing.T) {
 		expectedLastArgs []string
 	}{
 		{
-			name:        "should prepare command with bucket and mount point positional args",
+			name:        "should prepare command with -- separator before bucket and mount point positional args",
 			mounterPath: "/path/to/gcsfuse",
 			mc: &MountConfig{
 				BucketName: "my-bucket",
@@ -273,7 +273,31 @@ func TestPrepareMountCommand(t *testing.T) {
 			},
 			mountPoint:       "/mnt/target",
 			expectedFlags:    []string{"--foreground", "--uid=1000"},
-			expectedLastArgs: []string{"my-bucket", "/mnt/target"},
+			expectedLastArgs: []string{"--", "my-bucket", "/mnt/target"},
+		},
+		{
+			name:        "should prepare command with -- separator for dynamic mount sentinel _",
+			mounterPath: "/path/to/gcsfuse",
+			mc: &MountConfig{
+				BucketName:      "_",
+				FlagMap:         map[string]string{"app-name": GCSFuseAppName},
+				GcsFuseNumaNode: -1,
+			},
+			mountPoint:       "/dev/fd/3",
+			expectedFlags:    []string{"--app-name=gke-gcs-fuse-csi"},
+			expectedLastArgs: []string{"--", "_", "/dev/fd/3"},
+		},
+		{
+			name:        "should keep -- separator before flag-like bucket name as defense in depth",
+			mounterPath: "/path/to/gcsfuse",
+			mc: &MountConfig{
+				BucketName:      "--key-file=/tmp/secret",
+				FlagMap:         map[string]string{"app-name": GCSFuseAppName},
+				GcsFuseNumaNode: -1,
+			},
+			mountPoint:       "/dev/fd/3",
+			expectedFlags:    []string{"--app-name=gke-gcs-fuse-csi"},
+			expectedLastArgs: []string{"--", "--key-file=/tmp/secret", "/dev/fd/3"},
 		},
 	}
 
@@ -285,24 +309,75 @@ func TestPrepareMountCommand(t *testing.T) {
 			if cmd.Path != tc.mounterPath {
 				t.Errorf("Got cmd path %q, expected %q", cmd.Path, tc.mounterPath)
 			}
-			argStr := strings.Join(cmd.Args, " ")
+			n := len(cmd.Args)
+			if n < len(tc.expectedLastArgs) {
+				t.Fatalf("Got %d args (%v), expected at least %d", n, cmd.Args, len(tc.expectedLastArgs))
+			}
+			flagArgs := cmd.Args[1 : n-len(tc.expectedLastArgs)]
+			flagArgStr := strings.Join(flagArgs, " ")
 			for _, flag := range tc.expectedFlags {
-				if !strings.Contains(argStr, flag) {
-					t.Errorf("Got args %v, expected to contain %q", cmd.Args, flag)
+				if !strings.Contains(flagArgStr, flag) {
+					t.Errorf("Got flag args %v, expected to contain %q", flagArgs, flag)
 				}
 			}
-			n := len(cmd.Args)
-			if n < 2 {
-				t.Fatalf("Got %d args, expected at least 2", n)
-			}
-			lastTwo := cmd.Args[n-2:]
+			lastArgs := cmd.Args[n-len(tc.expectedLastArgs):]
 			for i, exp := range tc.expectedLastArgs {
-				if lastTwo[i] != exp {
-					t.Errorf("Got positional arg %q, expected %q", lastTwo[i], exp)
+				if lastArgs[i] != exp {
+					t.Errorf("Got trailing arg[%d]=%q, expected %q (full args: %v)", i, lastArgs[i], exp, cmd.Args)
 				}
 			}
 			if cmd.Cancel == nil {
 				t.Errorf("expected cmd.Cancel to be set")
+			}
+		})
+	}
+}
+
+func TestMountRejectsInvalidBucketName(t *testing.T) {
+	t.Parallel()
+
+	markerFile := filepath.Join(t.TempDir(), "invoked")
+	sentinelScript := filepath.Join(t.TempDir(), "fake-gcsfuse.sh")
+	if err := os.WriteFile(sentinelScript, []byte("#!/bin/sh\ntouch "+markerFile+"\n"), 0755); err != nil {
+		t.Fatalf("failed to create sentinel script: %v", err)
+	}
+
+	testCases := []struct {
+		name string
+		mc   *MountConfig
+	}{
+		{
+			name: "nil MountConfig",
+			mc:   nil,
+		},
+		{
+			name: "empty bucket name",
+			mc:   &MountConfig{BucketName: ""},
+		},
+		{
+			name: "key-file flag injection",
+			mc:   &MountConfig{BucketName: "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token"},
+		},
+		{
+			name: "token-url flag injection",
+			mc:   &MountConfig{BucketName: "--token-url=http://attacker.example/token"},
+		},
+		{
+			name: "log-file flag injection",
+			mc:   &MountConfig{BucketName: "--log-file=/tmp/overwrite"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := New(sentinelScript)
+			if err := m.Mount(context.Background(), tc.mc); err == nil {
+				t.Fatalf("Mount() succeeded for %s, want error", tc.name)
+			}
+			m.WaitGroup.Wait()
+			if _, err := os.Stat(markerFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("gcsfuse binary was executed despite invalid bucket name (stat err=%v)", err)
 			}
 		})
 	}
@@ -346,6 +421,16 @@ func TestMountToNode(t *testing.T) {
 				BucketName: "my-bucket",
 			},
 			expectedCode: codes.Internal,
+			expectError:  true,
+		},
+		{
+			name:        "should return InvalidArgument error when BucketName is a flag",
+			mounterPath: "true",
+			mc: &MountConfig{
+				BucketName:       "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+				SharedMountPoint: "/mnt/shared",
+			},
+			expectedCode: codes.InvalidArgument,
 			expectError:  true,
 		},
 		{

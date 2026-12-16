@@ -19,11 +19,14 @@ package sidecarmounter
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -1087,5 +1090,62 @@ func TestReadDriverFlagsForDefaulting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNewMountConfigRejectsInvalidBucketName(t *testing.T) {
+	t.Parallel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sc-cfg-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	sp := filepath.Join(sockDir, "socket")
+	l, err := net.Listen("unix", sp)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", sp, err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+
+	payload, err := json.Marshal(MountConfig{
+		BucketName: "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		conn, acceptErr := l.Accept()
+		if acceptErr != nil {
+			errCh <- acceptErr
+			return
+		}
+		defer conn.Close()
+		errCh <- util.SendMsg(conn, int(pr.Fd()), payload)
+	}()
+
+	got := NewMountConfig(sp, nil)
+	if sendErr := <-errCh; sendErr != nil {
+		t.Fatalf("SendMsg: %v", sendErr)
+	}
+	if got != nil {
+		t.Fatalf("NewMountConfig() = %+v, want nil for invalid bucket name", got)
+	}
+
+	errBytes, err := os.ReadFile(filepath.Join(sockDir, util.ErrorFileName))
+	if err != nil {
+		t.Fatalf("ReadFile error file: %v", err)
+	}
+	if !strings.Contains(string(errBytes), "invalid bucket name") {
+		t.Errorf("error file = %q, want substring %q", string(errBytes), "invalid bucket name")
 	}
 }

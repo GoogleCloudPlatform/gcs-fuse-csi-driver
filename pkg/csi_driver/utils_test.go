@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/cloud_provider/clientset"
@@ -2115,5 +2116,121 @@ func TestCheckMounterPodErrorFileSymlinkReturnsPermissionDenied(t *testing.T) {
 	}
 	if code != codes.PermissionDenied {
 		t.Errorf("checkMounterPodErrorFile code = %v, want %v (err=%v)", code, codes.PermissionDenied, err)
+	}
+}
+
+func TestParseRequestArgumentsBucketNameValidation(t *testing.T) {
+	t.Parallel()
+
+	capMount := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{
+			Mount: &csi.VolumeCapability_MountVolume{},
+		},
+	}
+
+	testCases := []struct {
+		name           string
+		volumeID       string
+		vc             map[string]string
+		wantBucketName string
+		wantErr        bool
+	}{
+		{
+			name:           "valid static PV bucket",
+			volumeID:       "my-valid-bucket:12345",
+			vc:             map[string]string{},
+			wantBucketName: "my-valid-bucket",
+		},
+		{
+			name:           "valid static PV dynamic mount sentinel",
+			volumeID:       "_",
+			vc:             map[string]string{},
+			wantBucketName: "_",
+		},
+		{
+			name:           "valid ephemeral bucket",
+			volumeID:       "csi-ephemeral-vol-id",
+			vc:             map[string]string{VolumeContextKeyEphemeral: util.TrueStr, VolumeContextKeyBucketName: "my.valid_bucket-1"},
+			wantBucketName: "my.valid_bucket-1",
+		},
+		{
+			name:           "valid ephemeral dynamic mount sentinel",
+			volumeID:       "csi-ephemeral-vol-id",
+			vc:             map[string]string{VolumeContextKeyEphemeral: util.TrueStr, VolumeContextKeyBucketName: "_"},
+			wantBucketName: "_",
+		},
+		{
+			name:     "rejects ephemeral bucket starting with --key-file",
+			volumeID: "csi-ephemeral-vol-id",
+			vc: map[string]string{
+				VolumeContextKeyEphemeral:  util.TrueStr,
+				VolumeContextKeyBucketName: "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects ephemeral bucket starting with --target",
+			volumeID: "csi-ephemeral-vol-id",
+			vc: map[string]string{
+				VolumeContextKeyEphemeral:  util.TrueStr,
+				VolumeContextKeyBucketName: "--target=/var/lib/kubelet/pods/victim-uid/volumes/kubernetes.io~csi/vol/mount",
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects ephemeral bucket with single dash flag",
+			volumeID: "csi-ephemeral-vol-id",
+			vc: map[string]string{
+				VolumeContextKeyEphemeral:  util.TrueStr,
+				VolumeContextKeyBucketName: "-o",
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects empty ephemeral bucket",
+			volumeID: "csi-ephemeral-vol-id",
+			vc: map[string]string{
+				VolumeContextKeyEphemeral:  util.TrueStr,
+				VolumeContextKeyBucketName: "",
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects static PV volumeID starting with flag",
+			volumeID: "--token-url=http://169.254.169.254",
+			vc:       map[string]string{},
+			wantErr:  true,
+		},
+		{
+			name:     "rejects static PV volumeID resolving to empty bucket",
+			volumeID: ":suffix-only",
+			vc:       map[string]string{},
+			wantErr:  true,
+		},
+		{
+			name:     "rejects uppercase bucket name",
+			volumeID: "Invalid-Bucket",
+			vc:       map[string]string{},
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args, err := parseRequestArguments(tc.volumeID, false, capMount, tc.vc)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseRequestArguments(%q, %v) succeeded with bucket %q, want error", tc.volumeID, tc.vc, args.bucketName)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRequestArguments(%q, %v) unexpected error: %v", tc.volumeID, tc.vc, err)
+			}
+			if args.bucketName != tc.wantBucketName {
+				t.Errorf("args.bucketName = %q, want %q", args.bucketName, tc.wantBucketName)
+			}
+		})
 	}
 }

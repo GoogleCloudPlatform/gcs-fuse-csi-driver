@@ -72,6 +72,26 @@ func TestMounterServer_Mount(t *testing.T) {
 			expectedError: "mount point cannot be empty",
 		},
 		{
+			name:        "should return InvalidArgument error when VolumeId parses to a flag",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "--key-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid bucket name",
+		},
+		{
+			name:        "should return InvalidArgument error when VolumeId parses to empty bucket name",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   ":suffix",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid bucket name",
+		},
+		{
 			name:        "should return Internal error when prepareConfigFile fails due to invalid config flag syntax",
 			mounterPath: "gcsfuse",
 			req: &mounter.MountRequest{

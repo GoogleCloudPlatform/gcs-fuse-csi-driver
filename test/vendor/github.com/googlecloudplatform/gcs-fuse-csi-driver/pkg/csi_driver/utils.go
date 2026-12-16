@@ -378,6 +378,9 @@ func parseRequestArguments(volumeID string, readOnly bool, volumeCapability *csi
 			return requestArgs{}, fmt.Errorf("VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
 		}
 	}
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return requestArgs{}, err
+	}
 	fuseMountOptions := []string{}
 	if readOnly {
 		fuseMountOptions = joinMountOptions(fuseMountOptions, []string{"ro"})
