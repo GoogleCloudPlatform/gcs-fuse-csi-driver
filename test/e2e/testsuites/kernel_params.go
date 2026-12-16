@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"local/test/e2e/specs"
@@ -35,6 +36,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	e2evolume "k8s.io/kubernetes/test/e2e/framework/volume"
 	storageframework "k8s.io/kubernetes/test/e2e/storage/framework"
@@ -418,17 +420,20 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		tPod := setupAndDeployTestPod(ctx, f, l.volumeResource, false /* needsFuseConnections */, "enable-kernel-reader=true,node_fuse_max_request_limit_kb=0,logging:severity:trace")
 		defer tPod.Cleanup(ctx)
 
-		// We use direct-io=true to bypass the page cache, allowing us to verify file I/O correctly.
-		ginkgo.By("Write a 16MB file in single block and read in single block")
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/dev/zero of=%s/testfile bs=%dM count=1 oflag=direct", mountPath, testFileSizeMiB))
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=%s/testfile of=/dev/null bs=%dM count=1 iflag=direct", mountPath, testFileSizeMiB))
-
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		ginkgo.By("Verifying write I/O is present in sidecar logs in 1MiB blocks")
-		assertFuseIO(tPod, "write", chunkSize1MiBBytes, expectedChunkCount, bucketName)
+		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
+		ginkgo.By("Verifying write and delete access on mount")
+		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
-		ginkgo.By("Verifying read I/O is present in sidecar logs in 1MiB blocks")
-		assertFuseIO(tPod, "read", chunkSize1MiBBytes, expectedChunkCount, bucketName)
+		// With node_fuse_max_request_limit_kb=0, both write and read I/O stay capped at 1MiB blocks.
+		ginkgo.By("Write and read a 16MiB file and verify 1MiB write and read I/O in sidecar logs")
+		verifyFuseIO(f, tPod, mountPath, bucketName, fuseIOExpectation{
+			fileSizeMiB:        testFileSizeMiB,
+			expectedWriteSize:  chunkSize1MiBBytes,
+			expectedWriteCount: expectedChunkCount,
+			expectedReadSize:   chunkSize1MiBBytes,
+			expectedReadCount:  expectedChunkCount,
+		})
 	})
 
 	ginkgo.It("should verify enabling kernel reader results in 16MiB readFile I/O", func() {
@@ -443,23 +448,24 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		tPod := setupAndDeployTestPod(ctx, f, l.volumeResource, false /* needsFuseConnections */, "enable-kernel-reader=true,logging:severity:trace")
 		defer tPod.Cleanup(ctx)
 
-		// We use direct-io=true to bypass the page cache, allowing us to verify file I/O correctly.
-		ginkgo.By("Write a 16MB file in a single block and read in a single block")
-		targetSize := int64(testFileSizeMiB * chunkSize1MiBBytes)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/dev/zero of=%s/testfile bs=%d count=1 oflag=direct", mountPath, targetSize))
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=%s/testfile of=/dev/null bs=%d count=1 iflag=direct", mountPath, targetSize))
-
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		ginkgo.By("Verifying write I/O is present in sidecar logs in 1MiB blocks")
-		assertFuseIO(tPod, "write", chunkSize1MiBBytes, expectedChunkCount, bucketName)
+		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
+		ginkgo.By("Verifying write and delete access on mount")
+		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
+		// Fall back to 1MiB read blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
+		expectedReadSize, expectedReadCount := int64(chunkSize1MiBBytes), expectedChunkCount
 		if isFuseMaxPagesLimitSupported(f, tPod) {
-			ginkgo.By("Verifying read I/O is present in sidecar logs in a single 16MiB block")
-			assertFuseIO(tPod, "read", targetSize, 1, bucketName)
-		} else {
-			ginkgo.By("Verifying read I/O falls back to 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported")
-			assertFuseIO(tPod, "read", chunkSize1MiBBytes, expectedChunkCount, bucketName)
+			expectedReadSize, expectedReadCount = int64(testFileSizeMiB*chunkSize1MiBBytes), 1
 		}
+		ginkgo.By("Write and read a 16MiB file and verify write and read I/O in sidecar logs")
+		verifyFuseIO(f, tPod, mountPath, bucketName, fuseIOExpectation{
+			fileSizeMiB:        testFileSizeMiB,
+			expectedWriteSize:  chunkSize1MiBBytes,
+			expectedWriteCount: expectedChunkCount,
+			expectedReadSize:   expectedReadSize,
+			expectedReadCount:  expectedReadCount,
+		})
 	})
 
 	ginkgo.It("should verify enabling kernel reader with non-default setting results in 32MiB read and write file I/O", func() {
@@ -482,23 +488,24 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		tPod.WaitForRunning(ctx)
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mountpoint %q", mountPath))
 
-		// We use direct-io=true to bypass the page cache, allowing us to verify file I/O correctly.
-		ginkgo.By("Write a 32MB file in a single block and read in a single block")
-		targetSize := int64(testFileSize32MiB * chunkSize1MiBBytes)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/dev/zero of=%s/testfile bs=%d count=1 oflag=direct", mountPath, targetSize))
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=%s/testfile of=/dev/null bs=%d count=1 iflag=direct", mountPath, targetSize))
-
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		ginkgo.By("Verifying write I/O is present in sidecar logs in 1MiB blocks")
-		assertFuseIO(tPod, "write", chunkSize1MiBBytes, testFileSize32MiB, bucketName)
+		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
+		ginkgo.By("Verifying write and delete access on mount")
+		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
+		// Fall back to 1MiB read blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
+		expectedReadSize, expectedReadCount := int64(chunkSize1MiBBytes), testFileSize32MiB
 		if isFuseMaxPagesLimitSupported(f, tPod) {
-			ginkgo.By("Verifying read I/O is present in sidecar logs in a single 32MiB block")
-			assertFuseIO(tPod, "read", targetSize, 1, bucketName)
-		} else {
-			ginkgo.By("Verifying read I/O falls back to 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported")
-			assertFuseIO(tPod, "read", chunkSize1MiBBytes, testFileSize32MiB, bucketName)
+			expectedReadSize, expectedReadCount = int64(testFileSize32MiB*chunkSize1MiBBytes), 1
 		}
+		ginkgo.By("Write and read a 32MiB file and verify write and read I/O in sidecar logs")
+		verifyFuseIO(f, tPod, mountPath, bucketName, fuseIOExpectation{
+			fileSizeMiB:        testFileSize32MiB,
+			expectedWriteSize:  chunkSize1MiBBytes,
+			expectedWriteCount: testFileSize32MiB,
+			expectedReadSize:   expectedReadSize,
+			expectedReadCount:  expectedReadCount,
+		})
 	})
 
 	ginkgo.It("should verify enabling kernel reader on multiple volumes inside a single pod yields independent 16MiB and 32MiB block file I/O", func() {
@@ -518,11 +525,16 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 			}
 		}()
 
+		const (
+			mountPath16 = "/mnt/test-16mib"
+			mountPath32 = "/mnt/test-32mib"
+		)
+
 		ginkgo.By("Configuring and deploying a multi-volume test pod")
 		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
-		tPod.SetupVolume(l.volumeResource, "vol-16mib", "/mnt/test-16mib", false,
+		tPod.SetupVolume(l.volumeResource, "vol-16mib", mountPath16, false,
 			"enable-kernel-reader=true,logging:severity:trace")
-		tPod.SetupVolume(volumeResource2, "vol-32mib", "/mnt/test-32mib", false,
+		tPod.SetupVolume(volumeResource2, "vol-32mib", mountPath32, false,
 			fmt.Sprintf("enable-kernel-reader=true,node_fuse_max_request_limit_kb=%d,file-system:fuse-max-request-size-kb:%d,logging:severity:trace", requestSize32MiBInKiB, requestSize32MiBInKiB))
 		tPod.SetupTmpVolumeMount(tmpMountPath)
 		tPod.SetResource("100m", "50Mi", "100Mi")
@@ -530,39 +542,43 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 
 		tPod.Create(ctx)
 		tPod.WaitForRunning(ctx)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, "mountpoint '/mnt/test-16mib'")
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, "mountpoint '/mnt/test-32mib'")
-
-		// We use direct-io=true to bypass the page cache, allowing us to verify file I/O correctly.
-		ginkgo.By("Write 16MiB to Volume 1 (vol-16mib) and verify write and read logs")
-		targetSize16 := int64(testFileSizeMiB * chunkSize1MiBBytes)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/dev/zero of=/mnt/test-16mib/testfile bs=%d count=1 oflag=direct", targetSize16))
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/mnt/test-16mib/testfile of=/dev/null bs=%d count=1 iflag=direct", targetSize16))
-
-		ginkgo.By("Write 32MiB to Volume 2 (vol-32mib) and verify write and read logs")
-		targetSize32 := int64(testFileSize32MiB * chunkSize1MiBBytes)
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/dev/zero of=/mnt/test-32mib/testfile bs=%d count=1 oflag=direct", targetSize32))
-		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("dd if=/mnt/test-32mib/testfile of=/dev/null bs=%d count=1 iflag=direct", targetSize32))
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mountpoint %q", mountPath16))
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mountpoint %q", mountPath32))
 
 		bucketName16 := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
 		bucketName32 := volumeResource2.VolSource.CSI.VolumeAttributes["bucketName"]
+		// Wait for fresh bucket IAM propagation on both mounts before measuring FUSE I/O counts.
+		ginkgo.By("Verifying write and delete access on both mounts")
+		tPod.VerifyWriteAndDeleteAccess(f, mountPath16)
+		tPod.VerifyWriteAndDeleteAccess(f, mountPath32)
 		maxPagesSupported := isFuseMaxPagesLimitSupported(f, tPod)
 
-		ginkgo.By("Verifying Volume 1 (16MiB) I/O traces in sidecar logs")
-		assertFuseIO(tPod, "write", chunkSize1MiBBytes, expectedChunkCount, bucketName16)
+		// Fall back to 1MiB read blocks on both volumes when /proc/sys/fs/fuse/max_pages_limit is unsupported.
+		ginkgo.By("Write 16MiB to Volume 1 (vol-16mib) and verify write and read logs")
+		readSize16, readCount16 := int64(chunkSize1MiBBytes), expectedChunkCount
 		if maxPagesSupported {
-			assertFuseIO(tPod, "read", targetSize16, 1, bucketName16)
-		} else {
-			assertFuseIO(tPod, "read", chunkSize1MiBBytes, expectedChunkCount, bucketName16)
+			readSize16, readCount16 = int64(testFileSizeMiB*chunkSize1MiBBytes), 1
 		}
+		verifyFuseIO(f, tPod, mountPath16, bucketName16, fuseIOExpectation{
+			fileSizeMiB:        testFileSizeMiB,
+			expectedWriteSize:  chunkSize1MiBBytes,
+			expectedWriteCount: expectedChunkCount,
+			expectedReadSize:   readSize16,
+			expectedReadCount:  readCount16,
+		})
 
-		ginkgo.By("Verifying Volume 2 (32MiB) I/O traces in sidecar logs")
-		assertFuseIO(tPod, "write", chunkSize1MiBBytes, testFileSize32MiB, bucketName32)
+		ginkgo.By("Write 32MiB to Volume 2 (vol-32mib) and verify write and read logs")
+		readSize32, readCount32 := int64(chunkSize1MiBBytes), testFileSize32MiB
 		if maxPagesSupported {
-			assertFuseIO(tPod, "read", targetSize32, 1, bucketName32)
-		} else {
-			assertFuseIO(tPod, "read", chunkSize1MiBBytes, testFileSize32MiB, bucketName32)
+			readSize32, readCount32 = int64(testFileSize32MiB*chunkSize1MiBBytes), 1
 		}
+		verifyFuseIO(f, tPod, mountPath32, bucketName32, fuseIOExpectation{
+			fileSizeMiB:        testFileSize32MiB,
+			expectedWriteSize:  chunkSize1MiBBytes,
+			expectedWriteCount: testFileSize32MiB,
+			expectedReadSize:   readSize32,
+			expectedReadCount:  readCount32,
+		})
 	})
 
 	ginkgo.It("should verify that once the GCSFuse mount is done the FUSE max_pages_limit on the host is reverted back to its original default value", func() {
@@ -655,15 +671,76 @@ func isFuseMaxPagesLimitSupported(f *framework.Framework, tPod *specs.TestPod) b
 	return strings.TrimSpace(out) == "true"
 }
 
-func assertFuseIO(tPod *specs.TestPod, opType string, targetSize int64, expectedCount int, bucketName string) {
-	gomega.Eventually(func() int {
-		stdout, err := tPod.GetSidecarLogs()
-		if err != nil {
-			return 0
-		}
-		if opType == "write" {
-			return countWriteSizes(stdout, targetSize, bucketName)
-		}
-		return countReadSizes(stdout, targetSize, bucketName)
-	}, retryTimeout, retryPolling).Should(gomega.Equal(expectedCount))
+type fuseIOExpectation struct {
+	fileSizeMiB        int
+	expectedWriteSize  int64
+	expectedWriteCount int
+	expectedReadSize   int64
+	expectedReadCount  int
+}
+
+// verifyFuseIO runs direct-I/O write and read of a fileSizeMiB file and asserts the expected
+// WriteFile and ReadFile trace counts in sidecar logs.
+func verifyFuseIO(f *framework.Framework, tPod *specs.TestPod, targetMountPath, bucketName string, exp fuseIOExpectation) {
+	ginkgo.GinkgoHelper()
+
+	fileSizeBytes := int64(exp.fileSizeMiB * chunkSize1MiBBytes)
+	testFile := targetMountPath + "/testfile"
+
+	// We use direct-io to bypass the page cache, allowing us to verify file I/O correctly.
+	steps := []struct {
+		op            string
+		cmd           string
+		targetSize    int64
+		expectedCount int
+		countFn       func(string, int64, string) int
+	}{
+		{
+			op:            "write",
+			cmd:           fmt.Sprintf("dd if=/dev/zero of=%q bs=%d count=1 oflag=direct", testFile, fileSizeBytes),
+			targetSize:    exp.expectedWriteSize,
+			expectedCount: exp.expectedWriteCount,
+			countFn:       countWriteSizes,
+		},
+		{
+			op:            "read",
+			cmd:           fmt.Sprintf("dd if=%q of=/dev/null bs=%d count=1 iflag=direct", testFile, fileSizeBytes),
+			targetSize:    exp.expectedReadSize,
+			expectedCount: exp.expectedReadCount,
+			countFn:       countReadSizes,
+		},
+	}
+
+	for _, s := range steps {
+		ginkgo.By(fmt.Sprintf("Running %s I/O on %s and verifying %d x %d-byte ops in sidecar logs", s.op, testFile, s.expectedCount, s.targetSize))
+
+		// Retry dd directly (instead of VerifyExecInPodSucceed) and snapshot the baseline matching
+		// log count before each attempt so any failed attempt's trace lines do not inflate the count.
+		var baseline int
+		gomega.Eventually(func() error {
+			logs, err := tPod.GetSidecarLogs()
+			if err != nil {
+				return err
+			}
+			baseline = s.countFn(logs, s.targetSize, bucketName)
+			_, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, tPod.GetPodName(), specs.TesterContainerName, "/bin/sh", "-c", s.cmd)
+			if err != nil {
+				return fmt.Errorf("%q failed: %w (stderr: %s)", s.cmd, err, stderr)
+			}
+			return nil
+		}, 2*time.Minute, retryPolling).Should(gomega.Succeed())
+
+		// Sidecar logs are append-only, so stop immediately if delta exceeds expectedCount.
+		gomega.Eventually(func() (int, error) {
+			logs, err := tPod.GetSidecarLogs()
+			if err != nil {
+				return 0, err
+			}
+			delta := s.countFn(logs, s.targetSize, bucketName) - baseline
+			if delta > s.expectedCount {
+				return delta, gomega.StopTrying(fmt.Sprintf("got %d %s ops of %d bytes (expected %d)", delta, s.op, s.targetSize, s.expectedCount))
+			}
+			return delta, nil
+		}, retryTimeout, retryPolling).Should(gomega.Equal(s.expectedCount))
+	}
 }
