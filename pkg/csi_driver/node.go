@@ -111,8 +111,15 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return nil, status.Errorf(codes.InvalidArgument, "NodePublishVolume target path must be provided")
 	}
 
-	// Get the Pod object.
+	// Validate the bucket name before fetching the Pod or building profile config
+	// so malformed bucket names fail fast with InvalidArgument without unnecessary
+	// lookups or an Internal error from missing profile scan annotations.
 	vc := req.GetVolumeContext()
+	if _, err := extractAndValidateBucketName(req.GetVolumeId(), vc); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	// Get the Pod object.
 	pod, err := s.k8sClients.GetPod(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "failed to get pod: %v", err)
