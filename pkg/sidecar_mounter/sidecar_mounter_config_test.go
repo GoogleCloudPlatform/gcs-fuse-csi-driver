@@ -19,12 +19,18 @@ package sidecarmounter
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"gopkg.in/yaml.v3"
@@ -1079,6 +1085,142 @@ func TestReadDriverFlagsForDefaulting(t *testing.T) {
 				if !reflect.DeepEqual(flagMap, tc.expectedFlags) {
 					t.Errorf("Expected flags %v, got: %v", tc.expectedFlags, flagMap)
 				}
+			}
+		})
+	}
+}
+
+func TestNewMountConfigRejectsInvalidPayloadAndClosesFD(t *testing.T) {
+	// Not parallel: prepareConfigFile cases reach prepareMountArgs(), which mutates
+	// package-level prometheusPort.
+
+	marshalConfig := func(t *testing.T, mc MountConfig) []byte {
+		t.Helper()
+		b, err := json.Marshal(mc)
+		if err != nil {
+			t.Fatalf("json.Marshal(%+v) error = %v", mc, err)
+		}
+		return b
+	}
+
+	testCases := []struct {
+		name          string
+		payload       []byte
+		wantErrSubstr string
+	}{
+		{
+			name:          "empty_bucket_name",
+			payload:       marshalConfig(t, MountConfig{BucketName: ""}),
+			wantErrSubstr: "failed to fetch bucket name from CSI driver",
+		},
+		{
+			name:          "short_flag_bucket",
+			payload:       marshalConfig(t, MountConfig{BucketName: "-o"}),
+			wantErrSubstr: "invalid bucket name",
+		},
+		{
+			name:          "long_flag_bucket",
+			payload:       marshalConfig(t, MountConfig{BucketName: "--key-file=/tmp/key"}),
+			wantErrSubstr: "invalid bucket name",
+		},
+		{
+			name:          "uppercase_bucket",
+			payload:       marshalConfig(t, MountConfig{BucketName: "My-Bucket"}),
+			wantErrSubstr: "invalid bucket name",
+		},
+		{
+			name:          "path_separator_bucket",
+			payload:       marshalConfig(t, MountConfig{BucketName: "bucket/sub"}),
+			wantErrSubstr: "invalid bucket name",
+		},
+		{
+			name:          "malformed_json",
+			payload:       []byte("{invalid"),
+			wantErrSubstr: "failed to unmarshal the mount config",
+		},
+		{
+			name: "valid_bucket_prepare_config_error_closes_fd",
+			payload: marshalConfig(t, MountConfig{
+				BucketName: "my-bucket",
+				Options:    []string{"logging:format:nested:bad"},
+			}),
+			wantErrSubstr: "invalid config file flag",
+		},
+		{
+			name: "dynamic_mount_prepare_config_error_closes_fd",
+			payload: marshalConfig(t, MountConfig{
+				BucketName: "_",
+				Options:    []string{"logging:format:nested:bad"},
+			}),
+			wantErrSubstr: "invalid config file flag",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Keep socket directory path short so AF_UNIX sun_path stays under 108 bytes.
+			baseDir, err := os.MkdirTemp("/tmp", "nmc-")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp() error = %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+			volDir := filepath.Join(baseDir, "vol")
+			if err := os.MkdirAll(volDir, 0o755); err != nil {
+				t.Fatalf("os.MkdirAll(%q) error = %v", volDir, err)
+			}
+			sockPath := filepath.Join(volDir, "socket")
+			ln, err := net.Listen("unix", sockPath)
+			if err != nil {
+				t.Fatalf("net.Listen(%q) error = %v", sockPath, err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+
+			pipeR, pipeW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe() error = %v", err)
+			}
+			t.Cleanup(func() { _ = pipeR.Close() })
+
+			sendErrCh := make(chan error, 1)
+			go func() {
+				defer pipeW.Close()
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					sendErrCh <- acceptErr
+					return
+				}
+				defer conn.Close()
+				sendErrCh <- util.SendMsg(conn, int(pipeW.Fd()), tc.payload)
+			}()
+
+			mc := NewMountConfig(sockPath, nil)
+			// Close the listener before waiting on sendErrCh so Accept cannot hang if Dial failed.
+			_ = ln.Close()
+			if sendErr := <-sendErrCh; sendErr != nil {
+				t.Fatalf("SendMsg() error = %v", sendErr)
+			}
+			if mc != nil {
+				t.Fatalf("NewMountConfig(%q) = %+v, want nil", sockPath, mc)
+			}
+
+			errBytes, err := os.ReadFile(filepath.Join(volDir, util.ErrorFileName))
+			if err != nil {
+				t.Fatalf("os.ReadFile(error) error = %v", err)
+			}
+			if !strings.Contains(string(errBytes), tc.wantErrSubstr) {
+				t.Errorf("error file = %q, want substring %q", string(errBytes), tc.wantErrSubstr)
+			}
+
+			// The sender closed pipeW; if NewMountConfig closed its received copy of the FD,
+			// reading from pipeR returns io.EOF immediately instead of timing out.
+			if err := pipeR.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatalf("pipeR.SetReadDeadline() error = %v", err)
+			}
+			var buf [1]byte
+			n, readErr := pipeR.Read(buf[:])
+			if n != 0 || !errors.Is(readErr, io.EOF) {
+				t.Errorf("pipeR.Read() = (%d, %v), want (0, io.EOF); received FD likely leaked", n, readErr)
 			}
 		})
 	}
