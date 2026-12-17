@@ -2582,3 +2582,260 @@ func TestCreateAnywhereCache(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckPVRelevanceInvalidBucketName(t *testing.T) {
+	testCases := []struct {
+		name         string
+		volumeHandle string
+	}{
+		{name: "short_flag", volumeHandle: "-o"},
+		{name: "long_flag", volumeHandle: "--target=/tmp"},
+		{name: "path_traversal", volumeHandle: "../other"},
+		{name: "uppercase", volumeHandle: "My-Bucket"},
+		{name: "flag_with_colon_suffix", volumeHandle: "--flag:12345"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := createPV(testPVName, testSCName, tc.volumeHandle, csiDriverName, nil, nil, nil)
+			f := newTestFixture(t, pv.DeepCopy(), validSC)
+
+			var bucketAttrsCalled bool
+			bucketAttrs = func(context.Context, *storage.Client, string) (*storage.BucketAttrs, error) {
+				bucketAttrsCalled = true
+				return nil, errors.New("unexpected bucketAttrs call")
+			}
+			t.Cleanup(func() { bucketAttrs = origbucketAttrs })
+
+			bucket, isPendingScan, err := f.scanner.checkPVRelevance(t.Context(), pv, validSC)
+			if err == nil {
+				t.Fatalf("checkPVRelevance(%q) = (%+v, %v, nil), want InvalidArgument error", tc.volumeHandle, bucket, isPendingScan)
+			}
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("checkPVRelevance(%q) code = %v, want %v (err: %v)", tc.volumeHandle, got, codes.InvalidArgument, err)
+			}
+			if bucket != nil {
+				t.Errorf("checkPVRelevance(%q) bucketInfo = %+v, want nil", tc.volumeHandle, bucket)
+			}
+			if isPendingScan {
+				t.Errorf("checkPVRelevance(%q) isPendingScan = true, want false", tc.volumeHandle)
+			}
+			if bucketAttrsCalled {
+				t.Errorf("checkPVRelevance(%q) called bucketAttrs, want rejected before GCS lookup", tc.volumeHandle)
+			}
+			updatedPV, err := f.kubeClient.CoreV1().PersistentVolumes().Get(t.Context(), testPVName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("GetPV(%q) error = %v", testPVName, err)
+			}
+			if _, hasLabel := updatedPV.Labels[profileManagedLabelKey]; hasLabel {
+				t.Errorf("checkPVRelevance(%q) patched label %q onto PV, want rejected before labeling", tc.volumeHandle, profileManagedLabelKey)
+			}
+		})
+	}
+}
+
+func TestSyncAnywhereCacheInvalidBucketName(t *testing.T) {
+	testCases := []struct {
+		name         string
+		volumeHandle string
+	}{
+		{name: "short_flag", volumeHandle: "-o"},
+		{name: "long_flag", volumeHandle: "--target=/tmp"},
+		{name: "path_traversal", volumeHandle: "../other"},
+		{name: "uppercase", volumeHandle: "My-Bucket"},
+		{name: "flag_with_colon_suffix", volumeHandle: "--flag:12345"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := &v1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: testPVName,
+				},
+				Spec: v1.PersistentVolumeSpec{
+					PersistentVolumeSource: v1.PersistentVolumeSource{
+						CSI: &v1.CSIPersistentVolumeSource{
+							VolumeHandle: tc.volumeHandle,
+							VolumeAttributes: map[string]string{
+								"anywhereCacheZones": "zone-a",
+							},
+						},
+					},
+				},
+			}
+
+			var apiCalled bool
+			mockClient := mockStorageControlClient{
+				GetAnywhereCacheFunc: func(context.Context, *controlpb.GetAnywhereCacheRequest, ...gax.CallOption) (*controlpb.AnywhereCache, error) {
+					apiCalled = true
+					return nil, errors.New("unexpected GetAnywhereCache call")
+				},
+				CreateAnywhereCacheFunc: func(context.Context, *controlpb.CreateAnywhereCacheRequest, ...gax.CallOption) (*control.CreateAnywhereCacheOperation, error) {
+					apiCalled = true
+					return nil, errors.New("unexpected CreateAnywhereCache call")
+				},
+			}
+
+			s := &Scanner{
+				eventRecorder:        record.NewFakeRecorder(10),
+				config:               &ScannerConfig{ClusterLocation: "us-central1", ProjectNumber: "123"},
+				storageControlClient: mockClient,
+			}
+
+			gotResults, err := s.syncAnywhereCache(t.Context(), pv, nil, []string{"zone-a"})
+			if err == nil {
+				t.Fatalf("syncAnywhereCache(%q) = (%+v, nil), want InvalidArgument error", tc.volumeHandle, gotResults)
+			}
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("syncAnywhereCache(%q) code = %v, want %v (err: %v)", tc.volumeHandle, got, codes.InvalidArgument, err)
+			}
+			if apiCalled {
+				t.Errorf("syncAnywhereCache(%q) called storageControlClient, want rejected before RPC", tc.volumeHandle)
+			}
+		})
+	}
+
+	nilCases := []struct {
+		name string
+		pv   *v1.PersistentVolume
+	}{
+		{name: "nil_pv", pv: nil},
+		{name: "nil_csi_spec", pv: &v1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: testPVName}}},
+	}
+	for _, tc := range nilCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scanner{
+				eventRecorder: record.NewFakeRecorder(10),
+				config:        &ScannerConfig{ClusterLocation: "us-central1", ProjectNumber: "123"},
+			}
+			gotResults, err := s.syncAnywhereCache(t.Context(), tc.pv, nil, []string{"zone-a"})
+			if err == nil {
+				t.Fatalf("syncAnywhereCache(%s) = (%+v, nil), want InvalidArgument error", tc.name, gotResults)
+			}
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("syncAnywhereCache(%s) code = %v, want %v (err: %v)", tc.name, got, codes.InvalidArgument, err)
+			}
+		})
+	}
+}
+
+func TestProcessNextWorkItemInvalidBucketNameNoRequeue(t *testing.T) {
+	pvInvalid := createPV(testPVName, testSCName, "--target=/tmp", csiDriverName, nil, nil, nil)
+	pvcBound := createPVC(testPVCName, testNamespace, testPVName, testSCName)
+	podWithPVC := createPod(testPodName, testNamespace, []v1.Volume{{
+		Name: "vol",
+		VolumeSource: v1.VolumeSource{
+			PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCName},
+		},
+	}}, podLabels, true)
+
+	testCases := []struct {
+		name           string
+		queueKey       string
+		initialObjects []runtime.Object
+	}{
+		{
+			name:           "pv_key_not_requeued",
+			queueKey:       pvPrefix + testPVName,
+			initialObjects: []runtime.Object{pvInvalid.DeepCopy(), validSC.DeepCopy()},
+		},
+		{
+			name:           "pod_key_not_requeued",
+			queueKey:       podPrefix + testNamespace + "/" + testPodName,
+			initialObjects: []runtime.Object{pvInvalid.DeepCopy(), pvcBound.DeepCopy(), podWithPVC.DeepCopy(), validSC.DeepCopy()},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFixture(t, tc.initialObjects...)
+			f.scanner.queue.Add(tc.queueKey)
+
+			if cont := f.scanner.processNextWorkItem(t.Context()); !cont {
+				t.Fatalf("processNextWorkItem() = false, want true")
+			}
+			if got := f.scanner.queue.NumRequeues(tc.queueKey); got != 0 {
+				t.Errorf("queue.NumRequeues(%q) = %d, want 0 (InvalidArgument must not requeue)", tc.queueKey, got)
+			}
+		})
+	}
+}
+
+func TestCheckPVRelevanceAndSyncAnywhereCacheValidColonSuffix(t *testing.T) {
+	const volumeHandle = testBucketName + ":12345"
+
+	t.Run("checkPVRelevance_v1", func(t *testing.T) {
+		pv := createPV(testPVName, testSCName, volumeHandle, csiDriverName, nil, nil, nil)
+		f := newTestFixture(t, pv.DeepCopy(), validSC)
+
+		var gotBucketArg string
+		bucketAttrs = func(_ context.Context, _ *storage.Client, name string) (*storage.BucketAttrs, error) {
+			gotBucketArg = name
+			return &storage.BucketAttrs{ProjectNumber: 123, LocationType: "region"}, nil
+		}
+		t.Cleanup(func() { bucketAttrs = origbucketAttrs })
+
+		bucket, _, err := f.scanner.checkPVRelevance(t.Context(), pv, validSC)
+		if err != nil {
+			t.Fatalf("checkPVRelevance(%q) unexpected error: %v", volumeHandle, err)
+		}
+		if bucket == nil || bucket.name != testBucketName {
+			t.Errorf("checkPVRelevance(%q) bucket = %+v, want name %q", volumeHandle, bucket, testBucketName)
+		}
+		if gotBucketArg != testBucketName {
+			t.Errorf("bucketAttrs called with %q, want %q", gotBucketArg, testBucketName)
+		}
+	})
+
+	t.Run("syncAnywhereCache", func(t *testing.T) {
+		origGetZones := utilGetZonesForClusterLocation
+		t.Cleanup(func() { utilGetZonesForClusterLocation = origGetZones })
+		utilGetZonesForClusterLocation = func(context.Context, string, *compute.Service, string) ([]string, error) {
+			return []string{"zone-a"}, nil
+		}
+
+		pv := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: testPVName},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{
+						VolumeHandle:     volumeHandle,
+						VolumeAttributes: map[string]string{"anywhereCacheZones": "zone-a"},
+					},
+				},
+			},
+		}
+
+		var gotCacheName string
+		mockClient := mockStorageControlClient{
+			GetAnywhereCacheFunc: func(_ context.Context, req *controlpb.GetAnywhereCacheRequest, _ ...gax.CallOption) (*controlpb.AnywhereCache, error) {
+				gotCacheName = req.GetName()
+				return &controlpb.AnywhereCache{
+					Name:            req.GetName(),
+					Zone:            "zone-a",
+					State:           "running",
+					Ttl:             durationpb.New(1 * time.Hour),
+					AdmissionPolicy: defaultAnywhereCacheAdmissionPolicyVal,
+				}, nil
+			},
+		}
+
+		s := &Scanner{
+			eventRecorder:        record.NewFakeRecorder(10),
+			config:               &ScannerConfig{ClusterLocation: "us-central1", ProjectNumber: "123"},
+			storageControlClient: mockClient,
+		}
+
+		results, err := s.syncAnywhereCache(t.Context(), pv, nil, []string{"zone-a"})
+		if err != nil {
+			t.Fatalf("syncAnywhereCache(%q) unexpected error: %v", volumeHandle, err)
+		}
+		wantCacheName := fmt.Sprintf("projects/_/buckets/%s/anywhereCaches/zone-a", testBucketName)
+		if gotCacheName != wantCacheName {
+			t.Errorf("GetAnywhereCache name = %q, want %q", gotCacheName, wantCacheName)
+		}
+		if res := results["zone-a"]; res == nil || res.err != nil {
+			t.Errorf("syncAnywhereCache(%q)[zone-a] = %+v, want nil error", volumeHandle, res)
+		}
+	})
+}

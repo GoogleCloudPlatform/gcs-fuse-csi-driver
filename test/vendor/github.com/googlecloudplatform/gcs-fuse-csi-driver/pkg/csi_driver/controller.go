@@ -90,6 +90,9 @@ func (s *controllerServer) ValidateVolumeCapabilities(ctx context.Context, req *
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "ValidateVolumeCapabilities volumeID must be provided")
 	}
+	if err := util.ValidateBucketName(volumeID); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	caps := req.GetVolumeCapabilities()
 	if len(caps) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "ValidateVolumeCapabilities volume capabilities must be provided")

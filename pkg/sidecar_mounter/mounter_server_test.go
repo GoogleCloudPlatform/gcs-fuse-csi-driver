@@ -72,6 +72,66 @@ func TestMounterServer_Mount(t *testing.T) {
 			expectedError: "mount point cannot be empty",
 		},
 		{
+			name:        "invalid_bucket_colon_only",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   ":12345",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
+			name:        "invalid_bucket_short_flag",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "-o",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
+			name:        "invalid_bucket_long_flag",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "--key-file=/tmp/key",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
+			name:        "invalid_bucket_flag_with_colon_suffix",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "--key-file=/tmp/key:12345",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
+			name:        "invalid_bucket_uppercase",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "My-Bucket",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
+			name:        "invalid_bucket_path_separator",
+			mounterPath: "gcsfuse",
+			req: &mounter.MountRequest{
+				VolumeId:   "bucket/sub",
+				MountPoint: "/mnt/shared",
+			},
+			expectedCode:  codes.InvalidArgument,
+			expectedError: "invalid GCS bucket name",
+		},
+		{
 			name:        "should return Internal error when prepareConfigFile fails due to invalid config flag syntax",
 			mounterPath: "gcsfuse",
 			req: &mounter.MountRequest{
@@ -109,6 +169,28 @@ func TestMounterServer_Mount(t *testing.T) {
 			overrideTmpVolume: true,
 			req: &mounter.MountRequest{
 				VolumeId:     "test-vol",
+				MountPoint:   "/", // root "/" is always mounted
+				MountOptions: []string{"disable-metrics-for-gke:true"},
+			},
+			expectSuccess: true,
+		},
+		{
+			name:              "valid_bucket_with_colon_suffix",
+			mounterPath:       dummySleepScript,
+			overrideTmpVolume: true,
+			req: &mounter.MountRequest{
+				VolumeId:     "test-vol:12345",
+				MountPoint:   "/", // root "/" is always mounted
+				MountOptions: []string{"disable-metrics-for-gke:true"},
+			},
+			expectSuccess: true,
+		},
+		{
+			name:              "valid_dynamic_mount_sentinel",
+			mounterPath:       dummySleepScript,
+			overrideTmpVolume: true,
+			req: &mounter.MountRequest{
+				VolumeId:     "_",
 				MountPoint:   "/", // root "/" is always mounted
 				MountOptions: []string{"disable-metrics-for-gke:true"},
 			},

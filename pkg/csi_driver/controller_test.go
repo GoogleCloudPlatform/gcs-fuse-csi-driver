@@ -1276,3 +1276,150 @@ func TestControllerUnpublishVolume(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateVolumeCapabilitiesInvalidBucketName(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		req  *csi.ValidateVolumeCapabilitiesRequest
+	}{
+		{
+			name: "empty_volume_id",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_short_flag",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "-o",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_long_flag",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "--target=/tmp",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_flag_with_colon_suffix",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "--target=/tmp:12345",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_uppercase",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "My-Bucket",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_path_traversal",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "../other",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "pv_too_short",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "ab",
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "ephemeral_long_flag",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "--target=/tmp",
+				VolumeContext:      map[string]string{VolumeContextKeyEphemeral: util.TrueStr},
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+		{
+			name: "ephemeral_colon_suffix_not_stripped",
+			req: &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           "my-bucket:12345",
+				VolumeContext:      map[string]string{VolumeContextKeyEphemeral: util.TrueStr},
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cs := initTestController(t, clientset.NewFakeClientset())
+			resp, err := cs.ValidateVolumeCapabilities(t.Context(), tc.req)
+			if err == nil {
+				t.Fatalf("ValidateVolumeCapabilities(%q) = %+v, nil; want InvalidArgument error", tc.req.GetVolumeId(), resp)
+			}
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("ValidateVolumeCapabilities(%q) code = %v, want %v (err: %v)", tc.req.GetVolumeId(), got, codes.InvalidArgument, err)
+			}
+		})
+	}
+}
+
+func TestValidateVolumeCapabilitiesValidBucketName(t *testing.T) {
+	t.Parallel()
+
+	secrets := map[string]string{
+		"projectID":               "test-project",
+		"serviceAccountName":      "test-sa-name",
+		"serviceAccountNamespace": "test-sa-namespace",
+	}
+
+	testCases := []struct {
+		name       string
+		bucketName string
+		volumeID   string
+	}{
+		{
+			name:       "standard_bucket",
+			bucketName: testVolumeID,
+			volumeID:   testVolumeID,
+		},
+		{
+			name:       "bucket_with_colon_suffix",
+			bucketName: testVolumeID,
+			volumeID:   testVolumeID + ":12345",
+		},
+		{
+			name:       "dynamic_mount_sentinel",
+			bucketName: "_",
+			volumeID:   "_",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cs := initTestController(t, clientset.NewFakeClientset())
+			if _, err := cs.CreateVolume(t.Context(), &csi.CreateVolumeRequest{
+				Name:               tc.bucketName,
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+				Secrets:            secrets,
+			}); err != nil {
+				t.Fatalf("CreateVolume(%q) setup failed: %v", tc.bucketName, err)
+			}
+
+			resp, err := cs.ValidateVolumeCapabilities(t.Context(), &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           tc.volumeID,
+				VolumeCapabilities: []*csi.VolumeCapability{testVolumeCapability},
+				Secrets:            secrets,
+			})
+			if err != nil {
+				t.Fatalf("ValidateVolumeCapabilities(%q) unexpected error: %v", tc.volumeID, err)
+			}
+			if resp.GetConfirmed() == nil {
+				t.Errorf("ValidateVolumeCapabilities(%q).Confirmed = nil, want non-nil", tc.volumeID)
+			}
+		})
+	}
+}
