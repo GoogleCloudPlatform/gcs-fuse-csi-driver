@@ -369,14 +369,27 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 	return args, nil
 }
 
-// parseRequestArguments parses volume arguments from the given CSI request parameters.
-func parseRequestArguments(volumeID string, readOnly bool, volumeCapability *csi.VolumeCapability, vc map[string]string) (requestArgs, error) {
+// extractAndValidateBucketName resolves the GCS bucket name from volumeID or
+// ephemeral volumeContext and validates it against Cloud Storage naming rules.
+func extractAndValidateBucketName(volumeID string, vc map[string]string) (string, error) {
 	bucketName := util.ParseVolumeID(volumeID)
 	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
 		bucketName = vc[VolumeContextKeyBucketName]
 		if len(bucketName) == 0 {
-			return requestArgs{}, fmt.Errorf("VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
+			return "", fmt.Errorf("VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
 		}
+	}
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return "", err
+	}
+	return bucketName, nil
+}
+
+// parseRequestArguments parses volume arguments from the given CSI request parameters.
+func parseRequestArguments(volumeID string, readOnly bool, volumeCapability *csi.VolumeCapability, vc map[string]string) (requestArgs, error) {
+	bucketName, err := extractAndValidateBucketName(volumeID, vc)
+	if err != nil {
+		return requestArgs{}, err
 	}
 	fuseMountOptions := []string{}
 	if readOnly {
