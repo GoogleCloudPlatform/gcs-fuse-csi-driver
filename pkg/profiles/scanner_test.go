@@ -656,17 +656,18 @@ func TestSyncPV(t *testing.T) {
 	})
 
 	testCases := []struct {
-		name            string
-		key             string
-		initialObjects  []runtime.Object
-		bucketI         *bucketInfo // Mocked result for non-override scans
-		scanErr         error
-		patchErr        error
-		wantErr         bool
-		expectScanCall  bool
-		expectedAnnots  map[string]string
-		expectResync    bool
-		controllerCrash bool
+		name              string
+		key               string
+		initialObjects    []runtime.Object
+		bucketI           *bucketInfo // Mocked result for non-override scans
+		scanErr           error
+		patchErr          error
+		wantErr           bool
+		expectScanCall    bool
+		expectedAnnots    map[string]string
+		expectResync      bool
+		controllerCrash   bool
+		forbidScanWarning bool
 	}{
 		{
 			name:           "Successful Sync - Should patch PV annotations",
@@ -779,11 +780,12 @@ func TestSyncPV(t *testing.T) {
 			expectScanCall: false,
 		},
 		{
-			name:           "Successful Sync - Override Mode - Should bypass scan",
-			key:            pvName,
-			initialObjects: []runtime.Object{pvOverride.DeepCopy(), relevantSC},
-			wantErr:        false,
-			expectScanCall: false, // Scan should be bypassed
+			name:              "Successful Sync - Override Mode - Should bypass scan",
+			key:               pvName,
+			initialObjects:    []runtime.Object{pvOverride.DeepCopy(), relevantSC},
+			wantErr:           false,
+			expectScanCall:    false, // Scan should be bypassed
+			forbidScanWarning: true,
 			expectedAnnots: map[string]string{
 				putil.AnnotationNumObjects:   "111",
 				putil.AnnotationTotalSize:    "2222",
@@ -817,6 +819,15 @@ func TestSyncPV(t *testing.T) {
 
 			if f.scanBucketFn.wasCalled != tc.expectScanCall {
 				t.Errorf("syncPV(%q) scanBucketImpl call status: got %v, want %v", tc.key, f.scanBucketFn.wasCalled, tc.expectScanCall)
+			}
+
+			if tc.forbidScanWarning {
+				for len(f.recorder.Events) > 0 {
+					ev := <-f.recorder.Events
+					if strings.HasPrefix(ev, "Warning "+reasonScanOperationWarning) {
+						t.Errorf("syncPV(%q) emitted unexpected warning event: %q", tc.key, ev)
+					}
+				}
 			}
 
 			if tc.expectedAnnots == nil {
@@ -2704,6 +2715,16 @@ func TestSyncPVProfilesV2(t *testing.T) {
 		putil.AnnotationTotalSize:  "2222",
 	}
 
+	overrideAnnotsWithMetadata := map[string]string{
+		putil.AnnotationStatus:          putil.ScanOverride,
+		putil.AnnotationNumObjects:      "111",
+		putil.AnnotationTotalSize:       "2222",
+		putil.AnnotationLastUpdatedTime: "2026-01-01T00:00:00Z",
+		putil.AnnotationLocationType:    "region",
+		putil.AnnotationHNSEnabled:      "false",
+	}
+	wantOverrideWarning := "Warning ScanOperationWarning Annotations [gke-gcsfuse/bucket-scan-status, gke-gcsfuse/bucket-scan-num-objects, gke-gcsfuse/bucket-scan-total-size-bytes] are deprecated and will be ignored"
+
 	testCases := []struct {
 		name        string
 		pv          *v1.PersistentVolume
@@ -2712,7 +2733,7 @@ func TestSyncPVProfilesV2(t *testing.T) {
 		syncTwice   bool
 		wantErr     bool
 		wantRequeue bool
-		wantEvent   string
+		wantEvents  []string
 	}{
 		{
 			name:  "No Anywhere Cache - Should not look up the bucket",
@@ -2721,8 +2742,53 @@ func TestSyncPVProfilesV2(t *testing.T) {
 			attrs: notCalled,
 		},
 		{
-			name:  "Override annotations without Anywhere Cache - Should leave annotations unchanged",
-			pv:    createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, overrideAnnots, nil),
+			name:       "Override annotations without Anywhere Cache - Should leave annotations unchanged and emit one warning across two syncs",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, overrideAnnots, nil),
+			sc:         validSC,
+			attrs:      notCalled,
+			syncTwice:  true,
+			wantEvents: []string{wantOverrideWarning},
+		},
+		{
+			name:       "Override status annotation only - Should list only status annotation",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, map[string]string{putil.AnnotationStatus: putil.ScanOverride}, nil),
+			sc:         validSC,
+			attrs:      notCalled,
+			wantEvents: []string{"Warning ScanOperationWarning Annotations [gke-gcsfuse/bucket-scan-status] are deprecated and will be ignored"},
+		},
+		{
+			name:       "Override annotations with leftover scan metadata - Should list only override annotations",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, overrideAnnotsWithMetadata, nil),
+			sc:         validSC,
+			attrs:      notCalled,
+			wantEvents: []string{wantOverrideWarning},
+		},
+		{
+			name: "Completed scan annotations - Should not emit warning",
+			pv: createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, map[string]string{
+				putil.AnnotationStatus:     scanCompleted,
+				putil.AnnotationNumObjects: "111",
+				putil.AnnotationTotalSize:  "2222",
+			}, nil),
+			sc:    validSC,
+			attrs: notCalled,
+		},
+		{
+			name: "Timed out scan annotations - Should not emit warning",
+			pv: createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, map[string]string{
+				putil.AnnotationStatus:     scanTimeout,
+				putil.AnnotationNumObjects: "111",
+				putil.AnnotationTotalSize:  "2222",
+			}, nil),
+			sc:    validSC,
+			attrs: notCalled,
+		},
+		{
+			name: "Scan count annotations without override status - Should not emit warning",
+			pv: createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, map[string]string{
+				putil.AnnotationNumObjects: "111",
+				putil.AnnotationTotalSize:  "2222",
+			}, nil),
 			sc:    validSC,
 			attrs: notCalled,
 		},
@@ -2733,13 +2799,13 @@ func TestSyncPVProfilesV2(t *testing.T) {
 			attrs: fakebucketAttrsFunc{attrs: &storage.BucketAttrs{LocationType: "zone"}},
 		},
 		{
-			name:      "Anywhere Cache with bucketAttrs error - Should emit one AnywhereCacheSyncError across two syncs",
-			pv:        createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, nil),
-			sc:        acSC,
-			attrs:     fakebucketAttrsFunc{err: errors.New("bucket attrs failed")},
-			syncTwice: true,
-			wantErr:   true,
-			wantEvent: "Warning AnywhereCacheSyncError",
+			name:       "Anywhere Cache with bucketAttrs error - Should emit one AnywhereCacheSyncError across two syncs",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, nil),
+			sc:         acSC,
+			attrs:      fakebucketAttrsFunc{err: errors.New("bucket attrs failed")},
+			syncTwice:  true,
+			wantErr:    true,
+			wantEvents: []string{"Warning AnywhereCacheSyncError"},
 		},
 		{
 			name:        "Anywhere Cache still creating - Should requeue and emit one event across two syncs",
@@ -2748,22 +2814,42 @@ func TestSyncPVProfilesV2(t *testing.T) {
 			attrs:       fakebucketAttrsFunc{attrs: &storage.BucketAttrs{LocationType: "region"}},
 			syncTwice:   true,
 			wantRequeue: true,
-			wantEvent:   "Normal AnywhereCacheSyncInfo",
+			wantEvents:  []string{"Normal AnywhereCacheSyncInfo"},
 		},
 		{
-			name:      "Deprecated scan parameter in StorageClass - Should emit one warning across two syncs",
-			pv:        createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, nil),
-			sc:        createStorageClass(testSCName, map[string]string{scanTimeoutKey: "5m"}),
-			attrs:     notCalled,
-			syncTwice: true,
-			wantEvent: "Warning ScanOperationWarning Parameters [bucketScanTimeout] are deprecated and will be ignored",
+			name:        "Override annotations with Anywhere Cache still creating - Should emit each event once across two syncs",
+			pv:          createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, overrideAnnots, nil),
+			sc:          acSC,
+			attrs:       fakebucketAttrsFunc{attrs: &storage.BucketAttrs{LocationType: "region"}},
+			syncTwice:   true,
+			wantRequeue: true,
+			wantEvents:  []string{wantOverrideWarning, "Normal AnywhereCacheSyncInfo"},
 		},
 		{
-			name:      "Deprecated scan parameters in PV volumeAttributes - Should emit warning",
-			pv:        createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, map[string]string{scanResyncPeriodKey: "24h", scanTimeoutKey: "5m"}),
+			name:       "Deprecated scan parameter in StorageClass - Should emit one warning across two syncs",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, nil),
+			sc:         createStorageClass(testSCName, map[string]string{scanTimeoutKey: "5m"}),
+			attrs:      notCalled,
+			syncTwice:  true,
+			wantEvents: []string{"Warning ScanOperationWarning Parameters [bucketScanTimeout] are deprecated and will be ignored"},
+		},
+		{
+			name:       "Deprecated scan parameters in PV volumeAttributes - Should emit warning",
+			pv:         createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, nil, map[string]string{scanResyncPeriodKey: "24h", scanTimeoutKey: "5m"}),
+			sc:         validSC,
+			attrs:      notCalled,
+			wantEvents: []string{"Warning ScanOperationWarning Parameters [bucketScanResyncPeriod, bucketScanTimeout] are deprecated and will be ignored"},
+		},
+		{
+			name:      "Deprecated scan parameter and override annotations - Should emit each warning once across two syncs",
+			pv:        createPV(testPVName, testSCName, testBucketName, csiDriverName, nil, overrideAnnots, map[string]string{scanTimeoutKey: "5m"}),
 			sc:        validSC,
 			attrs:     notCalled,
-			wantEvent: "Warning ScanOperationWarning Parameters [bucketScanResyncPeriod, bucketScanTimeout] are deprecated and will be ignored",
+			syncTwice: true,
+			wantEvents: []string{
+				"Warning ScanOperationWarning Parameters [bucketScanTimeout] are deprecated and will be ignored",
+				wantOverrideWarning,
+			},
 		},
 	}
 
@@ -2822,12 +2908,14 @@ func TestSyncPVProfilesV2(t *testing.T) {
 			for len(f.recorder.Events) > 0 {
 				events = append(events, <-f.recorder.Events)
 			}
-			if tc.wantEvent == "" {
-				if len(events) != 0 {
-					t.Errorf("got events %v, want none", events)
+			if len(events) != len(tc.wantEvents) {
+				t.Errorf("got events %v, want %d events with prefixes %v", events, len(tc.wantEvents), tc.wantEvents)
+			} else {
+				for i, want := range tc.wantEvents {
+					if !strings.HasPrefix(events[i], want) {
+						t.Errorf("event[%d] = %q, want prefix %q", i, events[i], want)
+					}
 				}
-			} else if len(events) != 1 || !strings.HasPrefix(events[0], tc.wantEvent) {
-				t.Errorf("got events %v, want 1 event starting with %q", events, tc.wantEvent)
 			}
 		})
 	}

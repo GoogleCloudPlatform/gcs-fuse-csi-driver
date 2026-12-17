@@ -219,10 +219,11 @@ type bucketInfo struct {
 
 // syncInfo holds information relevant to the PV resync.
 type syncInfo struct {
-	lastSuccessfulScan         time.Time
-	nextScan                   time.Time
-	lastEvent                  *EventInfo
-	deprecatedScanParamsWarned bool
+	lastSuccessfulScan                  time.Time
+	nextScan                            time.Time
+	lastEvent                           *EventInfo
+	deprecatedScanParamsWarned          bool
+	deprecatedOverrideAnnotationsWarned bool
 }
 
 // EventInfo holds information relevant to a PV event.
@@ -847,6 +848,33 @@ func (s *Scanner) warnDeprecatedScanParams(pv *v1.PersistentVolume, sc *storagev
 	s.eventRecorder.Eventf(pv, v1.EventTypeWarning, reasonScanOperationWarning, "Parameters [%s] are deprecated and will be ignored", params)
 }
 
+// warnDeprecatedOverrideAnnotations emits a one-time Warning event on the PV when bucket scan override annotations are set.
+func (s *Scanner) warnDeprecatedOverrideAnnotations(pv *v1.PersistentVolume) {
+	// Only check when status is "override"; otherwise PVs with leftover completed/timeout scan results would get false warnings.
+	if pv == nil || pv.Annotations[profilesutil.AnnotationStatus] != profilesutil.ScanOverride {
+		return
+	}
+	deprecated := profilesutil.PvAnnotationIntersection(pv, []string{
+		profilesutil.AnnotationStatus,
+		profilesutil.AnnotationNumObjects,
+		profilesutil.AnnotationTotalSize,
+	})
+
+	s.pvMutex.Lock()
+	info := s.trackedPVs[pv.Name]
+	alreadyWarned := info.deprecatedOverrideAnnotationsWarned
+	info.deprecatedOverrideAnnotationsWarned = true
+	s.trackedPVs[pv.Name] = info
+	s.pvMutex.Unlock()
+	if alreadyWarned {
+		return
+	}
+
+	annotations := strings.Join(deprecated, ", ")
+	klog.Warningf("PV %q: annotations [%s] are deprecated and will be ignored", pv.Name, annotations)
+	s.eventRecorder.Eventf(pv, v1.EventTypeWarning, reasonScanOperationWarning, "Annotations [%s] are deprecated and will be ignored", annotations)
+}
+
 // emitCachedEvent filters out duplicate events for the same PV to prevent
 // event flooding during cases like "anywhere cache" creation period (which can
 // take up to 1 hour). It only emits and updates the cache if the event
@@ -971,6 +999,7 @@ func (s *Scanner) syncPV(ctx context.Context, key string) error {
 
 	if s.config.EnableProfilesV2 {
 		s.warnDeprecatedScanParams(pv, sc)
+		s.warnDeprecatedOverrideAnnotations(pv)
 	}
 
 	// Check if the PV uses an Anywhere Cache enabled StorageClass.
