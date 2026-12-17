@@ -81,10 +81,6 @@ var (
 	// GCSFuse kernel params feature.
 	enableGCSFuseKernelParams = flag.Bool("enable-gcsfuse-kernel-params", false, "Enable gcsfuse kernel params feature.")
 
-	// GCSFuse shared mount flags.
-	enableSharedMount        = flag.Bool("enable-shared-mount", false, "Enable the shared mount feature.")
-	allowCustomMounterImages = flag.Bool("allow-custom-mounter-images", false, "Allow arbitrary non-GKE-managed images to be used for mounter pods.")
-
 	// GCSFuse profiles flags.
 	enableGCSFuseProfiles         = flag.Bool("enable-gcsfuse-profiles", false, "Enable the gcsfuse profiles feature.")
 	datafluxParallelism           = flag.Int("dataflux-parallelism", 0, "Number of go routines for Dataflux lister. Defaults to 0 (10X number of available vCPUs).")
@@ -200,7 +196,7 @@ func main() {
 		}()
 	}
 
-	clientset, err := clientset.New(*kubeconfigPath, *informerResyncDurationSec, *runController, *kubeAPIBurst, *kubeAPIQPS, *enableGCSFuseProfiles, *enableSharedMount)
+	clientset, err := clientset.New(*kubeconfigPath, *informerResyncDurationSec, *runController, *kubeAPIBurst, *kubeAPIQPS, *enableGCSFuseProfiles, false)
 	if err != nil {
 		klog.Fatalf("Failed to configure k8s client: %v", err)
 	}
@@ -253,10 +249,10 @@ func main() {
 			AutoGoMemLimitRatio:  *autoGoMemLimitRatio,
 		},
 		SharedMountOptions: &driver.SharedMountOptions{
-			Enabled:                  *enableSharedMount,
+			Enabled:                  false,
 			FuseSocketDir:            *fuseSocketDir,
 			DriverNamespace:          *driverNamespace,
-			AllowCustomMounterImages: *allowCustomMounterImages,
+			AllowCustomMounterImages: false,
 			EmptyDirBasePath: func(podUID string) string {
 				return filepath.Join(util.KubeletDir, "pods", podUID, "volumes", "kubernetes.io~empty-dir", util.SidecarContainerTmpVolumeName)
 			},
@@ -311,14 +307,10 @@ func main() {
 			}
 			featureOptions.FeatureGCSFuseProfiles.Scanner = s
 		}
-		if *enableSharedMount || *enableGCSFuseProfiles {
+		if *enableGCSFuseProfiles {
 			clientset.ConfigurePVLister(ctx, pvEventHandlerFuncs)
 			clientset.ConfigurePodLister(ctx, "", podEventHandlerFuncs)
 			clientset.ConfigurePVCLister(ctx)
-		}
-		if *enableSharedMount {
-			clientset.ConfigurePodTemplateLister(ctx)
-			clientset.ConfigureConfigMapLister(ctx, *driverNamespace)
 		}
 	}
 
