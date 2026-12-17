@@ -386,6 +386,13 @@ func (s *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		return s.NodePublishVolumeForSharedMount(ctx, req)
 	}
 
+	// Validate the bucket name before fetching the Pod or building profile config
+	// so malformed bucket names fail fast with InvalidArgument without unnecessary
+	// lookups or an Internal error from missing profile scan annotations.
+	if _, err := extractAndValidateBucketName(req.GetVolumeId(), vc); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	// Get the Pod object.
 	pod, err := s.k8sClients.GetPodWithFallback(vc[VolumeContextKeyPodNamespace], vc[VolumeContextKeyPodName])
 	if err != nil {
@@ -1411,6 +1418,13 @@ func (s *nodeServer) executeNodeStageVolume(ctx context.Context, req *csi.NodeSt
 	pvName := vc[util.VolumeContextKeyPVName]
 	if pvName == "" {
 		return nil, status.Errorf(codes.Internal, "PV name not found in VolumeContext (key %q)", util.VolumeContextKeyPVName)
+	}
+
+	// Validate the bucket name before building profile config so malformed
+	// bucket names fail fast with InvalidArgument instead of hitting an Internal
+	// error from missing profile scan annotations.
+	if _, err := extractAndValidateBucketName(volumeID, vc); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to parse request arguments: %v", err)
 	}
 
 	// Build profile config and merge recommended mount options if storage profiles are enabled.

@@ -73,6 +73,15 @@ func New(mounterPath, fuseSocketDir string) (mount.Interface, error) {
 }
 
 func (m *Mounter) Mount(source string, target string, fstype string, options []string) error {
+	// Validate source and target before opening /dev/fuse or invoking mount(8),
+	// since mount-utils passes positional arguments without a "--" separator.
+	if err := util.ValidateBucketName(source); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(target) {
+		return fmt.Errorf("invalid mount target %q: must be an absolute path", target)
+	}
+
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
