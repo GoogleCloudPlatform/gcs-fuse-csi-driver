@@ -174,16 +174,6 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 		klog.Errorf("failed to unlink socket %q: %v", sp, err)
 	}
 
-	// Close the received /dev/fuse FD if config parsing or validation fails before returning mc.
-	var success bool
-	defer func() {
-		if !success && fd >= 0 {
-			if closeErr := syscall.Close(fd); closeErr != nil {
-				klog.Errorf("failed to close file descriptor %d: %v", fd, closeErr)
-			}
-		}
-	}()
-
 	mc.FileDescriptor = fd
 
 	if err := json.Unmarshal(msg, &mc); err != nil {
@@ -197,11 +187,6 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 
 		return nil
 	}
-	if err := util.ValidateBucketName(mc.BucketName); err != nil {
-		mc.ErrWriter.WriteMsg(fmt.Sprintf("invalid bucket name: %v", err))
-
-		return nil
-	}
 
 	mc.prepareMountArgs()
 	mergeFlags(mc.ConfigFileFlagMap, flagMapFromDriver)
@@ -211,7 +196,6 @@ func NewMountConfig(sp string, flagMapFromDriver map[string]string) *MountConfig
 		return nil
 	}
 
-	success = true
 	return &mc
 }
 

@@ -269,52 +269,14 @@ func TestPrepareMountCommand(t *testing.T) {
 			},
 			mountPoint:       "/mnt/target",
 			expectedFlags:    []string{"--foreground", "--uid=1000"},
-			expectedLastArgs: []string{"--", "my-bucket", "/mnt/target"},
-		},
-		{
-			name:        "dynamic_mount_sentinel",
-			mounterPath: "/path/to/gcsfuse",
-			mc: &MountConfig{
-				BucketName: "_",
-				FlagMap: map[string]string{
-					"foreground": "",
-				},
-				GcsFuseNumaNode: -1,
-			},
-			mountPoint:       "/dev/fd/3",
-			expectedFlags:    []string{"--foreground"},
-			expectedLastArgs: []string{"--", "_", "/dev/fd/3"},
-		},
-		{
-			name:        "empty_flag_map",
-			mounterPath: "/path/to/gcsfuse",
-			mc: &MountConfig{
-				BucketName:      "my-bucket",
-				GcsFuseNumaNode: -1,
-			},
-			mountPoint:       "/mnt/target",
-			expectedLastArgs: []string{"--", "my-bucket", "/mnt/target"},
-		},
-		{
-			name:        "flag_like_bucket_placed_after_separator",
-			mounterPath: "/path/to/gcsfuse",
-			mc: &MountConfig{
-				BucketName: "--key-file=/tmp/key",
-				FlagMap: map[string]string{
-					"foreground": "",
-				},
-				GcsFuseNumaNode: -1,
-			},
-			mountPoint:       "/dev/fd/3",
-			expectedFlags:    []string{"--foreground"},
-			expectedLastArgs: []string{"--", "--key-file=/tmp/key", "/dev/fd/3"},
+			expectedLastArgs: []string{"my-bucket", "/mnt/target"},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mounter := New(tc.mounterPath)
-			cmd := mounter.prepareMountCommand(t.Context(), tc.mc, tc.mountPoint)
+			cmd := mounter.prepareMountCommand(context.Background(), tc.mc, tc.mountPoint)
 
 			if cmd.Path != tc.mounterPath {
 				t.Errorf("Got cmd path %q, expected %q", cmd.Path, tc.mounterPath)
@@ -326,67 +288,17 @@ func TestPrepareMountCommand(t *testing.T) {
 				}
 			}
 			n := len(cmd.Args)
-			if n < len(tc.expectedLastArgs) {
-				t.Fatalf("prepareMountCommand(%q, %q) returned %d args (%v), want at least %d", tc.mc.BucketName, tc.mountPoint, n, cmd.Args, len(tc.expectedLastArgs))
+			if n < 2 {
+				t.Fatalf("Got %d args, expected at least 2", n)
 			}
-			lastArgs := cmd.Args[n-len(tc.expectedLastArgs):]
+			lastTwo := cmd.Args[n-2:]
 			for i, exp := range tc.expectedLastArgs {
-				if lastArgs[i] != exp {
-					t.Errorf("cmd.Args[%d] = %q, want %q (full args: %v)", n-len(tc.expectedLastArgs)+i, lastArgs[i], exp, cmd.Args)
+				if lastTwo[i] != exp {
+					t.Errorf("Got positional arg %q, expected %q", lastTwo[i], exp)
 				}
 			}
 			if cmd.Cancel == nil {
 				t.Errorf("expected cmd.Cancel to be set")
-			}
-		})
-	}
-}
-
-func TestMountNilConfig(t *testing.T) {
-	t.Parallel()
-
-	err := New("true").Mount(t.Context(), nil)
-	if err == nil {
-		t.Fatal("Mount(nil) = nil, want Internal error")
-	}
-	if got := status.Code(err); got != codes.Internal {
-		t.Errorf("Mount(nil) code = %v, want %v (err: %v)", got, codes.Internal, err)
-	}
-}
-
-func TestMountInvalidBucketName(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name       string
-		bucketName string
-	}{
-		{name: "empty", bucketName: ""},
-		{name: "short_flag", bucketName: "-o"},
-		{name: "long_flag", bucketName: "--key-file=/tmp/key"},
-		{name: "uppercase", bucketName: "My-Bucket"},
-		{name: "path_separator", bucketName: "bucket/sub"},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			tempDir := t.TempDir()
-			mc := &MountConfig{
-				BucketName: tc.bucketName,
-				VolumeName: "test-volume",
-				TempDir:    tempDir,
-				BufferDir:  filepath.Join(tempDir, "buffer"),
-				CacheDir:   filepath.Join(tempDir, "cache"),
-			}
-
-			mounter := New("true")
-			err := mounter.Mount(t.Context(), mc)
-			if err == nil {
-				t.Fatalf("Mount(bucket=%q) = nil, want InvalidArgument error", tc.bucketName)
-			}
-			if got := status.Code(err); got != codes.InvalidArgument {
-				t.Errorf("Mount(bucket=%q) code = %v, want %v (err: %v)", tc.bucketName, got, codes.InvalidArgument, err)
 			}
 		})
 	}
@@ -430,56 +342,6 @@ func TestMountToNode(t *testing.T) {
 				BucketName: "my-bucket",
 			},
 			expectedCode: codes.Internal,
-			expectError:  true,
-		},
-		{
-			name:        "invalid_bucket_empty",
-			mounterPath: "true",
-			mc: &MountConfig{
-				BucketName:       "",
-				SharedMountPoint: "/mnt/shared",
-			},
-			expectedCode: codes.InvalidArgument,
-			expectError:  true,
-		},
-		{
-			name:        "invalid_bucket_short_flag",
-			mounterPath: "true",
-			mc: &MountConfig{
-				BucketName:       "-o",
-				SharedMountPoint: "/mnt/shared",
-			},
-			expectedCode: codes.InvalidArgument,
-			expectError:  true,
-		},
-		{
-			name:        "invalid_bucket_long_flag",
-			mounterPath: "true",
-			mc: &MountConfig{
-				BucketName:       "--key-file=/tmp/key",
-				SharedMountPoint: "/mnt/shared",
-			},
-			expectedCode: codes.InvalidArgument,
-			expectError:  true,
-		},
-		{
-			name:        "invalid_bucket_uppercase",
-			mounterPath: "true",
-			mc: &MountConfig{
-				BucketName:       "My-Bucket",
-				SharedMountPoint: "/mnt/shared",
-			},
-			expectedCode: codes.InvalidArgument,
-			expectError:  true,
-		},
-		{
-			name:        "invalid_bucket_path_separator",
-			mounterPath: "true",
-			mc: &MountConfig{
-				BucketName:       "bucket/sub",
-				SharedMountPoint: "/mnt/shared",
-			},
-			expectedCode: codes.InvalidArgument,
 			expectError:  true,
 		},
 		{

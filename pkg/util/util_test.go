@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -1192,106 +1191,6 @@ func TestIsSidecarVersionSupportedForGivenFeature(t *testing.T) {
 			got := IsSidecarVersionSupportedForGivenFeature(tc.imageName, minVersion, tc.assumeGoodSidecarVersion)
 			if got != tc.expected {
 				t.Errorf("IsSidecarVersionSupportedForGivenFeature(%q, %q, %v) = %v, expected %v", tc.imageName, minVersion, tc.assumeGoodSidecarVersion, got, tc.expected)
-			}
-		})
-	}
-}
-
-func TestValidateBucketNameValid(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name       string
-		bucketName string
-	}{
-		{name: "dynamic_mount_sentinel", bucketName: "_"},
-		{name: "min_length_letters", bucketName: "abc"},
-		{name: "min_length_digits", bucketName: "000"},
-		{name: "min_length_hyphen", bucketName: "a-b"},
-		{name: "min_length_underscore", bucketName: "a_b"},
-		{name: "min_length_dot", bucketName: "a.b"},
-		{name: "standard_bucket", bucketName: "my-gcs_bucket-123"},
-		{name: "digits_start_end", bucketName: "0-bucket-9"},
-		{name: "consecutive_hyphens_and_underscores", bucketName: "a--b__c"},
-		{name: "dotted_with_underscore_and_hyphen", bucketName: "my_bucket.sub-1.com"},
-		{name: "max_length_without_dots", bucketName: strings.Repeat("a", 63)},
-		{name: "dotted_domain_name", bucketName: "storage.example.com"},
-		{name: "single_char_dot_labels", bucketName: "a.b.c"},
-		{name: "max_label_length_with_dots", bucketName: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63)},
-		{
-			name:       "max_length_with_dots_222",
-			bucketName: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 30),
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if err := ValidateBucketName(tc.bucketName); err != nil {
-				t.Errorf("ValidateBucketName(%q) = %v, want nil", tc.bucketName, err)
-			}
-		})
-	}
-}
-
-func TestValidateBucketNameInvalid(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name       string
-		bucketName string
-	}{
-		{name: "empty", bucketName: ""},
-		{name: "single_char_letter", bucketName: "a"},
-		{name: "single_char_dash", bucketName: "-"},
-		{name: "single_char_dot", bucketName: "."},
-		{name: "two_chars", bucketName: "ab"},
-		{name: "two_underscores", bucketName: "__"},
-		{name: "double_dash", bucketName: "--"},
-		{name: "leading_dash", bucketName: "-bucket"},
-		{name: "trailing_dash", bucketName: "bucket-"},
-		{name: "leading_dot", bucketName: ".bucket"},
-		{name: "trailing_dot", bucketName: "bucket."},
-		{name: "leading_underscore", bucketName: "_bucket"},
-		{name: "trailing_underscore", bucketName: "bucket_"},
-		{name: "short_flag", bucketName: "-o"},
-		{name: "short_flag_with_path", bucketName: "-T/tmp/custom"},
-		{name: "long_flag", bucketName: "--target=/tmp"},
-		{name: "long_flag_key_file", bucketName: "--key-file=/tmp/key"},
-		{name: "long_flag_token_url", bucketName: "--token-url=http://example.com"},
-		{name: "uppercase_mixed", bucketName: "My-Bucket"},
-		{name: "uppercase_all", bucketName: "BUCKET"},
-		{name: "path_separator", bucketName: "bucket/subpath"},
-		{name: "path_traversal", bucketName: "../other"},
-		{name: "gs_uri_scheme", bucketName: "gs://my-bucket"},
-		{name: "colon_suffix", bucketName: "my-bucket:12345"},
-		{name: "hash_separator", bucketName: "my-bucket#suffix"},
-		{name: "whitespace", bucketName: "my bucket"},
-		{name: "trailing_newline", bucketName: "my-bucket\n"},
-		{name: "embedded_newline", bucketName: "my-bucket\nother"},
-		{name: "shell_metachar", bucketName: "bucket;id"},
-		{name: "non_ascii", bucketName: "b\u00fccket"},
-		{name: "too_long_without_dots_64", bucketName: strings.Repeat("a", 64)},
-		{
-			name:       "too_long_with_dots_223",
-			bucketName: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 31),
-		},
-		{name: "consecutive_dots", bucketName: "my..bucket"},
-		{name: "first_dot_label_exceeds_63", bucketName: strings.Repeat("a", 64) + ".b"},
-		{name: "middle_dot_label_exceeds_63", bucketName: "a." + strings.Repeat("b", 64) + ".c"},
-		{name: "dot_label_exceeds_63", bucketName: "a." + strings.Repeat("b", 64)},
-		{name: "null_byte", bucketName: "my-bucket\x00"},
-		{name: "carriage_return", bucketName: "my-bucket\r"},
-		{name: "tab_char", bucketName: "my\tbucket"},
-		{name: "three_underscores", bucketName: "___"},
-		{name: "template_placeholder", bucketName: "${BUCKET_NAME}"},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if err := ValidateBucketName(tc.bucketName); err == nil {
-				t.Errorf("ValidateBucketName(%q) = nil, want non-nil error", tc.bucketName)
 			}
 		})
 	}

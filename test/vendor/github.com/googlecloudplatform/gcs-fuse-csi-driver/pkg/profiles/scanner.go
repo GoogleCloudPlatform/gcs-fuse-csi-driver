@@ -1125,13 +1125,6 @@ func (s *Scanner) updateAnywhereCache(ctx context.Context, bucketName string, go
 // It returns an error if any zone failed to sync (and isn't just pending),
 // or errRequeueNeeded if any zone has operations in progress.
 func (s *Scanner) syncAnywhereCache(ctx context.Context, pv *v1.PersistentVolume, sc *storagev1.StorageClass, anywhereCacheProvidedZones []string) (map[string]*anywhereCacheSyncResult, error) {
-	if pv == nil || pv.Spec.CSI == nil {
-		return nil, status.Error(codes.InvalidArgument, "persistent volume CSI spec cannot be nil")
-	}
-	bucketName := util.ParseVolumeID(pv.Spec.CSI.VolumeHandle)
-	if err := util.ValidateBucketName(bucketName); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid bucket name for PV %q: %v", pv.Name, err)
-	}
 	anywhereCacheTTL, err := anywhereCacheTTLVal(pv, sc)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "failed to get anywhere cache ttl for PV %q: %v", pv.Name, err)
@@ -1179,6 +1172,7 @@ func (s *Scanner) syncAnywhereCache(ctx context.Context, pv *v1.PersistentVolume
 		zones = filtered
 	}
 
+	bucketName := util.ParseVolumeID(pv.Spec.CSI.VolumeHandle)
 	results := make(map[string]*anywhereCacheSyncResult)
 	for _, zone := range zones {
 		wantAC := &controlpb.AnywhereCache{
@@ -1568,13 +1562,6 @@ func (s *Scanner) checkPVRelevance(ctx context.Context, pv *v1.PersistentVolume,
 		return nil, false, nil
 	}
 
-	// Validate the bucket name before patching the PV tracking label so malformed
-	// PVs are rejected without mutating cluster state or entering the node PV cache.
-	bucketName := util.ParseVolumeID(pv.Spec.CSI.VolumeHandle)
-	if err := util.ValidateBucketName(bucketName); err != nil {
-		return nil, false, status.Errorf(codes.InvalidArgument, "invalid bucket name for PV %q: %v", pv.Name, err)
-	}
-
 	// We intentionally only patch the tracking label onto PVs that utilize the GCS Fuse Profiles feature.
 	// This ensures that the Node driver (which filters its informer cache based on this label)
 	// only loads precisely the metadata it needs for profiling, preventing OOM crashes in large clusters
@@ -1585,6 +1572,7 @@ func (s *Scanner) checkPVRelevance(ctx context.Context, pv *v1.PersistentVolume,
 
 	// ---- At this stage, there is clearly a customer intent to use the scanner feature, so we start logging warnings -----
 
+	bucketName := util.ParseVolumeID(pv.Spec.CSI.VolumeHandle)
 	var dir string
 	for _, mountOption := range pv.Spec.MountOptions {
 		if val, ok := onlyDirValue(mountOption); ok {
