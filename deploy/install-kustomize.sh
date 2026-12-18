@@ -23,8 +23,17 @@ set -o nounset
 set -o errexit
 set -o pipefail
 
-script_path="$(readlink -f -- "$0")"
-script_dir="$(dirname -- "${script_path}")"
+target="$0"
+while [ -L "${target}" ]; do
+  target_dir="$(dirname -- "${target}")"
+  link_dir="$(CDPATH="" cd -P -- "${target_dir}" && pwd -P)"
+  target="$(readlink -- "${target}")"
+  if [[ "${target}" != /* ]]; then
+    target="${link_dir}/${target}"
+  fi
+done
+target_dir="$(dirname -- "${target}")"
+script_dir="$(CDPATH="" cd -P -- "${target_dir}" && pwd -P)"
 readonly INSTALL_DIR="${script_dir}/../bin"
 
 if [ ! -f "${INSTALL_DIR}" ]; then
