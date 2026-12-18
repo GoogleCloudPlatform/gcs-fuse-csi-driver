@@ -36,10 +36,7 @@ target_dir="$(dirname -- "${target}")"
 script_dir="$(CDPATH="" cd -P -- "${target_dir}" && pwd -P)"
 readonly INSTALL_DIR="${script_dir}/../bin"
 
-if [ ! -f "${INSTALL_DIR}" ]; then
-  mkdir -p -- "${INSTALL_DIR}"
-fi
-rm -f -- "${INSTALL_DIR}/kustomize"
+mkdir -p -- "${INSTALL_DIR}"
 
 echo "installing kustomize"
 
@@ -88,6 +85,7 @@ fi
 
 tar -xzf "${archive}"
 
+rm -f -- "${INSTALL_DIR}/kustomize"
 cp -- ./kustomize "${INSTALL_DIR}/kustomize"
 
 popd >& /dev/null
