@@ -23,14 +23,14 @@ set -o nounset
 set -o errexit
 set -o pipefail
 
-readonly INSTALL_DIR="$( dirname -- "$( readlink -f -- "$0"; )"; )/../bin"
+script_path="$(readlink -f -- "$0")"
+script_dir="$(dirname -- "${script_path}")"
+readonly INSTALL_DIR="${script_dir}/../bin"
 
 if [ ! -f "${INSTALL_DIR}" ]; then
   mkdir -p -- "${INSTALL_DIR}"
 fi
-if [ -f "${INSTALL_DIR}/kustomize" ]; then
-  rm -- "${INSTALL_DIR}/kustomize"
-fi
+rm -f -- "${INSTALL_DIR}/kustomize"
 
 echo "installing kustomize"
 
