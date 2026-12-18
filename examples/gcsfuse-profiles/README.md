@@ -17,25 +17,27 @@ limitations under the License.
 
 # GCSFuse Profiles Example
 
-## Grant the GCSFuse CSI Controller access to your bucket:
+## Set environment variables:
 ```bash
 GCS_PROJECT=your-bucket-project-id
 BUCKET_NAME=your-bucket-name
 PROJECT_ID=$(gcloud config get project)
 PROJECT_NUMBER=$(gcloud projects describe ${PROJECT_ID} --format="value(projectNumber)")
+```
 
-# 1. Create a custom role in the bucket project for bucket-specific permissions
+## Grant the GCSFuse CSI Controller access for Anywhere Cache:
+Required when using a profile with Anywhere Cache enabled (such as `gcsfusecsi-serving`, used in `pv-pvc-deployment.yaml`). Skip this section for `gcsfusecsi-training` and `gcsfusecsi-checkpointing`.
+
+```bash
+# 1. Create a custom role in the bucket project for bucket metadata and Anywhere Cache management
 gcloud iam roles create gke.gcsfuse.profileUser \
   --project=${GCS_PROJECT} \
   --title="GCSFuse CSI Profile User" \
-  --description="Allows scanning GCS buckets for objects and retrieving bucket metadata and the creation of Anywhere Caches." \
-  --permissions="storage.objects.list,\
-storage.buckets.get,\
+  --description="Allows retrieving bucket metadata and managing Anywhere Caches." \
+  --permissions="storage.buckets.get,\
 storage.anywhereCaches.create,\
 storage.anywhereCaches.get,\
-storage.anywhereCaches.list,\
-storage.anywhereCaches.update\
-"
+storage.anywhereCaches.update"
 
 # 2. Bind the custom role to the GCSFuse CSI controller on the specific bucket
 gcloud storage buckets add-iam-policy-binding gs://${BUCKET_NAME} \
@@ -43,10 +45,10 @@ gcloud storage buckets add-iam-policy-binding gs://${BUCKET_NAME} \
   --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/gcs-fuse-csi-driver/sa/gcs-fuse-csi-controller-sa" \
   --role="projects/${GCS_PROJECT}/roles/gke.gcsfuse.profileUser"
 
-# 3. Grant access needed to determine zones for anywherecaches:
+# 3. Grant access needed to determine zones for Anywhere Cache
 gcloud projects add-iam-policy-binding ${PROJECT_ID} \
-	    --member "principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/gcs-fuse-csi-driver/sa/gcs-fuse-csi-controller-sa" \
-	    --role "roles/compute.viewer"
+  --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/gcs-fuse-csi-driver/sa/gcs-fuse-csi-controller-sa" \
+  --role="roles/compute.viewer"
 ```
 
 ## Create the workload KSA and grant it permissions to your bucket:
@@ -54,11 +56,13 @@ gcloud projects add-iam-policy-binding ${PROJECT_ID} \
 kubectl create serviceaccount my-ksa
 
 gcloud storage buckets add-iam-policy-binding gs://${BUCKET_NAME} \
-    --member "principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/default/sa/my-ksa" \
-    --role "roles/storage.objectUser"
+  --project=${GCS_PROJECT} \
+  --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/default/sa/my-ksa" \
+  --role="roles/storage.objectUser"
 ```
 
 ## Apply the PV / PVC / Deployment:
+Update `volumeHandle` (and `only-dir` if needed) in `examples/gcsfuse-profiles/pv-pvc-deployment.yaml`, then apply:
 ```bash
 kubectl apply -f examples/gcsfuse-profiles/pv-pvc-deployment.yaml
 ```
