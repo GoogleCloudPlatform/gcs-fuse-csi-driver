@@ -21,56 +21,66 @@
 
 set -o nounset
 set -o errexit
+set -o pipefail
 
 readonly INSTALL_DIR="$( dirname -- "$( readlink -f -- "$0"; )"; )/../bin"
 
 if [ ! -f "${INSTALL_DIR}" ]; then
-  mkdir -p "${INSTALL_DIR}"
+  mkdir -p -- "${INSTALL_DIR}"
 fi
 if [ -f "${INSTALL_DIR}/kustomize" ]; then
-  rm ${INSTALL_DIR}/kustomize
+  rm -- "${INSTALL_DIR}/kustomize"
 fi
 
 echo "installing kustomize"
 
-tmpDir=`mktemp -d`
+tmpDir="$(mktemp -d)"
 if [[ ! "$tmpDir" || ! -d "$tmpDir" ]]; then
   echo "Could not create temp dir."
   exit 1
 fi
 
 function cleanup {
-  rm -rf "$tmpDir"
+  rm -rf -- "$tmpDir"
 }
 
 trap cleanup EXIT
 
-pushd $tmpDir >& /dev/null
+pushd -- "$tmpDir" >& /dev/null
 
-opsys=windows
-arch=amd64
-if [[ "$OSTYPE" == linux* ]]; then
-  opsys=linux
-elif [[ "$OSTYPE" == darwin* ]]; then
-  opsys=darwin
+version="v5.4.3"
+arch="amd64"
+opsys=""
+expected_sha256=""
+# Update checksums from the release checksums.txt when bumping version.
+if [[ "${OSTYPE:-}" == linux* ]]; then
+  opsys="linux"
+  expected_sha256="3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7"
+elif [[ "${OSTYPE:-}" == darwin* ]]; then
+  opsys="darwin"
+  expected_sha256="6a708ef727594bbb5f2b8f9f8049375a6028d57fa8897c1f9e78effde4e403a2"
+else
+  echo "Unsupported OS: ${OSTYPE:-}" >&2
+  exit 1
 fi
 
-# As github has a limit on what stored in releases/, and kustomize has many different package
-# versions, we just point directly at the version we want. See
-# github.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh.
+archive="kustomize_${version}_${opsys}_${arch}.tar.gz"
+url="https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${version}/${archive}"
+curl --proto '=https' --tlsv1.2 -fsSL -o "${archive}" -- "${url}"
 
-version=v5.4.3
-url_base=https://api.github.com/repos/kubernetes-sigs/kustomize/releases/tags/kustomize%2F
-curl -s ${url_base}${version} |\
-  grep browser_download.*${opsys}_${arch} |\
-  cut -d '"' -f 4 |\
-  sort -V | tail -n 1 |\
-  xargs curl -s -O -L
+if command -v sha256sum >/dev/null 2>&1; then
+  printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+elif command -v shasum >/dev/null 2>&1; then
+  printf '%s  %s\n' "${expected_sha256}" "${archive}" | shasum -a 256 -c -
+else
+  echo "Neither sha256sum nor shasum is available to verify ${archive}." >&2
+  exit 1
+fi
 
-tar xzf ./kustomize_v*_${opsys}_${arch}.tar.gz
+tar -xzf "${archive}"
 
-cp ./kustomize ${INSTALL_DIR}/kustomize
+cp -- ./kustomize "${INSTALL_DIR}/kustomize"
 
 popd >& /dev/null
 
-${INSTALL_DIR}/kustomize version
+"${INSTALL_DIR}/kustomize" version
