@@ -466,32 +466,56 @@ func isGrpcMetric(name string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(name, "volume_"), "grpc_")
 }
 
-// allowedSidecarMetricPrefixes lists the metric name prefixes (ignoring any "volume_" prefix) that
-// gcsfuse and its gRPC client emit, plus the Go runtime and process metrics that gcsfuse's default
-// Prometheus registry exposes. The sidecar metrics socket lives in the pod's emptyDir, which the
-// workload can write to, so families with any other name are dropped rather than re-exported on the
-// node driver's metrics endpoint.
-var allowedSidecarMetricPrefixes = []string{
-	"buffered_read_",
-	"file_cache_",
-	"fs_",
-	"gcs_",
-	"go_",
-	"grpc_",
-	"metadata_cache_",
-	"process_",
-	"promhttp_",
-	"read_", // read_block_sizes
+// allowedSidecarMetricTypes maps each gcsfuse metric family name (ignoring any "volume_" prefix) to
+// its expected type. The sidecar metrics socket lives in the pod's emptyDir, which the workload can
+// write to, so families with any other name or type are dropped rather than re-exported on the node
+// driver's metrics endpoint. New gcsfuse metrics need to be added here before they are exported.
+var allowedSidecarMetricTypes = map[string]dto.MetricType{
+	// Public gcsfuse metrics picked up by the GKE metrics collector
+	// (fs_ops_latency is renamed to fs_ops_latencies under the new metrics schema).
+	"fs_ops_count":                dto.MetricType_COUNTER,
+	"fs_ops_error_count":          dto.MetricType_COUNTER,
+	"fs_ops_latency":              dto.MetricType_HISTOGRAM,
+	"fs_ops_latencies":            dto.MetricType_HISTOGRAM,
+	"file_cache_read_bytes_count": dto.MetricType_COUNTER,
+	"file_cache_read_count":       dto.MetricType_COUNTER,
+	"file_cache_read_latencies":   dto.MetricType_HISTOGRAM,
+	"gcs_download_bytes_count":    dto.MetricType_COUNTER,
+	"gcs_read_bytes_count":        dto.MetricType_COUNTER,
+	"gcs_read_count":              dto.MetricType_COUNTER,
+	"gcs_reader_count":            dto.MetricType_COUNTER,
+	"gcs_request_count":           dto.MetricType_COUNTER,
+	"gcs_request_latencies":       dto.MetricType_HISTOGRAM,
+
+	// gRPC transport metrics (GKE 1.36+).
+	"grpc_client_attempt_started":      dto.MetricType_COUNTER,
+	"grpc_client_call_duration":        dto.MetricType_HISTOGRAM,
+	"grpc_lb_rls_default_target_picks": dto.MetricType_COUNTER,
+	"grpc_lb_rls_failed_picks":         dto.MetricType_COUNTER,
+
+	// Other gcsfuse metrics. The GKE metrics collector doesn't use these, but users may scrape them
+	// from the node driver's metrics endpoint directly.
+	"buffered_read_fallback_trigger_count": dto.MetricType_COUNTER,
+	"buffered_read_read_latency":           dto.MetricType_HISTOGRAM,
+	"fs_read_bytes_count":                  dto.MetricType_COUNTER,
+	"fs_streaming_write_fallback_count":    dto.MetricType_COUNTER,
+	"gcs_retry_count":                      dto.MetricType_COUNTER,
+	"metadata_cache_read_count":            dto.MetricType_COUNTER,
+	"metadata_cache_size":                  dto.MetricType_GAUGE,
+	"read_block_sizes":                     dto.MetricType_HISTOGRAM,
 }
 
-func isAllowedSidecarMetric(name string) bool {
-	trimmed := strings.TrimPrefix(name, "volume_")
-	for _, prefix := range allowedSidecarMetricPrefixes {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
+func isAllowedSidecarMetric(metricFamily *dto.MetricFamily) bool {
+	name := metricFamily.GetName()
+	metricType := metricFamily.GetType()
+	if metricType == dto.MetricType_GAUGE_HISTOGRAM {
+		// transformMetricFamily and emitMetricFamily export gauge histograms as histograms.
+		metricType = dto.MetricType_HISTOGRAM
 	}
-	klog.V(6).Infof("dropping unrecognized sidecar metric family %q", name)
+	if wantType, ok := allowedSidecarMetricTypes[strings.TrimPrefix(name, "volume_")]; ok && metricType == wantType {
+		return true
+	}
+	klog.V(6).Infof("dropping unrecognized sidecar metric family %q of type %v", name, metricFamily.GetType())
 
 	return false
 }
@@ -963,7 +987,7 @@ func hasValidMetricValue(metricType dto.MetricType, metric *dto.Metric) bool {
 // transformMetricFamily normalizes the MetricFamily name and injects constLabels directly in-place
 // without allocating intermediate prometheus.Metric or prometheus.Desc wrappers.
 func (c *metricsCollector) transformMetricFamily(metricFamily *dto.MetricFamily) bool {
-	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily.GetName()) {
+	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily) {
 		return false
 	}
 
@@ -1072,7 +1096,7 @@ func newConstPrometheusMetric(desc *prometheus.Desc, metricType dto.MetricType, 
 
 // emitMetricFamily iterates MetricFamily, converts metricFamily.Metric to prometheus.Metric, and emits the metric via the given chan.
 func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch chan<- prometheus.Metric) {
-	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily.GetName()) {
+	if isEmptyMetricFamily(metricFamily) || !isAllowedSidecarMetric(metricFamily) {
 		return
 	}
 	help := metricFamily.GetHelp()
