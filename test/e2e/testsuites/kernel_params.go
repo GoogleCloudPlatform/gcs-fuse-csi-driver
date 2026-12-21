@@ -257,6 +257,11 @@ func verifyFuseIO(f *framework.Framework, tPod *specs.TestPod, targetMountPath, 
 
 			_, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, tPod.GetPodName(), specs.TesterContainerName, "/bin/sh", "-c", s.cmd)
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "%q failed with stderr: %s", s.cmd, stderr)
+			// BusyBox dd exits 0 on a short read or write, so also require one full block in and out.
+			g.Expect(stderr).To(gomega.And(
+				gomega.ContainSubstring("1+0 records in"),
+				gomega.ContainSubstring("1+0 records out"),
+			), "%q did not transfer one full block", s.cmd)
 
 			// Wait briefly for the ops from this attempt to show up in the sidecar logs. The logs
 			// are append-only, so once at least wantOps are logged the count is checked exactly.
