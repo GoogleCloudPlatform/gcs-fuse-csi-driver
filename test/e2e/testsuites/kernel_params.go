@@ -247,27 +247,30 @@ func verifyFuseIO(f *framework.Framework, tPod *specs.TestPod, targetMountPath, 
 		wantOps := want.fileSizeMiB / s.opSizeMiB
 		ginkgo.By(fmt.Sprintf("Running %q and verifying %d %s ops of %dMiB in sidecar logs", s.cmd, wantOps, s.opName, s.opSizeMiB))
 
-		// Run dd without the retries hidden in VerifyExecInPodSucceed, and count the matching ops
-		// already in the logs before each attempt, so that ops logged by a failed attempt (e.g. on
-		// a transient 403) are not counted.
-		var opsBefore int
+		// Run dd and verify its sidecar logs in the same retry loop so that a failed dd, a
+		// short read/write (where BusyBox dd can still exit 0), or a late-flushing log line
+		// from a prior failed attempt is retried cleanly with a fresh opsBefore baseline.
 		gomega.Eventually(func(g gomega.Gomega) {
 			logs, err := tPod.GetSidecarLogs()
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			opsBefore = countFuseOps(logs, s.opName, s.opSizeMiB, bucketName)
+			opsBefore := countFuseOps(logs, s.opName, s.opSizeMiB, bucketName)
+
 			_, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, tPod.GetPodName(), specs.TesterContainerName, "/bin/sh", "-c", s.cmd)
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "%q failed with stderr: %s", s.cmd, stderr)
-		}, 2*time.Minute, retryPolling).Should(gomega.Succeed())
 
-		// Wait for the ops to show up in the sidecar logs. The logs are append-only, so once at
-		// least wantOps are logged the count is checked exactly instead of waiting any longer.
-		var ops int
-		gomega.Eventually(func() (int, error) {
-			logs, err := tPod.GetSidecarLogs()
-			ops = countFuseOps(logs, s.opName, s.opSizeMiB, bucketName) - opsBefore
-			return ops, err
-		}, retryTimeout, retryPolling).Should(gomega.BeNumerically(">=", wantOps))
-		gomega.Expect(ops).To(gomega.Equal(wantOps), "unexpected number of %dMiB %s ops", s.opSizeMiB, s.opName)
+			// Wait briefly for the ops from this attempt to show up in the sidecar logs. The logs
+			// are append-only, so once at least wantOps are logged the count is checked exactly.
+			var ops int
+			g.Eventually(func() (int, error) {
+				logs, err := tPod.GetSidecarLogs()
+				if err != nil {
+					return 0, err
+				}
+				ops = countFuseOps(logs, s.opName, s.opSizeMiB, bucketName) - opsBefore
+				return ops, nil
+			}, 30*time.Second, retryPolling).Should(gomega.BeNumerically(">=", wantOps))
+			g.Expect(ops).To(gomega.Equal(wantOps), "unexpected number of %dMiB %s ops", s.opSizeMiB, s.opName)
+		}, 2*time.Minute, retryPolling).Should(gomega.Succeed())
 	}
 }
 
