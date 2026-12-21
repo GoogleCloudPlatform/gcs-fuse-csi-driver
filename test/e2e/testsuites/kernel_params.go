@@ -247,9 +247,10 @@ func verifyFuseIO(f *framework.Framework, tPod *specs.TestPod, targetMountPath, 
 		wantOps := want.fileSizeMiB / s.opSizeMiB
 		ginkgo.By(fmt.Sprintf("Running %q and verifying %d %s ops of %dMiB in sidecar logs", s.cmd, wantOps, s.opName, s.opSizeMiB))
 
-		// Run dd and verify its sidecar logs in the same retry loop so that a failed dd, a
-		// short read/write (where BusyBox dd can still exit 0), or a late-flushing log line
-		// from a prior failed attempt is retried cleanly with a fresh opsBefore baseline.
+		// Run dd and verify its sidecar logs in the same retry loop. dd can fail with a transient
+		// 403 while the IAM grant on the fresh bucket propagates. A failed dd, a short read or
+		// write (BusyBox dd can still exit 0), or a late-flushing log line from a prior failed
+		// attempt is retried with a fresh opsBefore baseline.
 		gomega.Eventually(func(g gomega.Gomega) {
 			logs, err := tPod.GetSidecarLogs()
 			g.Expect(err).NotTo(gomega.HaveOccurred())
@@ -487,9 +488,6 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		defer tPod.Cleanup(ctx)
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
-		ginkgo.By("Verifying write and delete access on mount")
-		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
 		// With node_fuse_max_request_limit_kb=0, both write and read I/O stay capped at 1MiB blocks.
 		ginkgo.By("Write and read a 16MiB file and verify 1MiB write and read I/O in sidecar logs")
@@ -509,9 +507,6 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		defer tPod.Cleanup(ctx)
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
-		ginkgo.By("Verifying write and delete access on mount")
-		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
 		// Writes arrive in 1MiB blocks and the read in a single 16MiB block. The read falls back to
 		// 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
@@ -544,9 +539,6 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mountpoint %q", mountPath))
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
-		// Wait for fresh bucket IAM propagation before measuring FUSE I/O counts.
-		ginkgo.By("Verifying write and delete access on mount")
-		tPod.VerifyWriteAndDeleteAccess(f, mountPath)
 
 		// Writes arrive in 1MiB blocks and the read in a single 32MiB block. The read falls back to
 		// 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
@@ -597,10 +589,6 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 
 		bucketName16 := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
 		bucketName32 := volumeResource2.VolSource.CSI.VolumeAttributes["bucketName"]
-		// Wait for fresh bucket IAM propagation on both mounts before measuring FUSE I/O counts.
-		ginkgo.By("Verifying write and delete access on both mounts")
-		tPod.VerifyWriteAndDeleteAccess(f, mountPath16)
-		tPod.VerifyWriteAndDeleteAccess(f, mountPath32)
 
 		// On each volume, writes arrive in 1MiB blocks and the read in a single block of the file
 		// size. Reads fall back to 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported.
