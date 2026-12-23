@@ -280,6 +280,20 @@ func verifyFuseIO(f *framework.Framework, tPod *specs.TestPod, targetMountPath, 
 	}
 }
 
+// defaultFuseMaxPages is the kernel's default limit on the size of a FUSE request, in pages: the
+// default of /proc/sys/fs/fuse/max_pages_limit, and the fixed limit on kernels without that sysctl.
+// A mount is capped at it unless the driver raises the limit for the mount.
+const defaultFuseMaxPages = 256
+
+// defaultMaxFuseRequestMiB returns that limit in MiB for the node running tPod. It depends on the
+// kernel page size: 1MiB with 4KiB pages, 4MiB with 16KiB pages and 16MiB with 64KiB pages.
+func defaultMaxFuseRequestMiB(f *framework.Framework, tPod *specs.TestPod) int {
+	out := tPod.VerifyExecInPodSucceedWithOutput(f, specs.TesterContainerName, "getconf PAGESIZE")
+	pageSizeBytes, err := strconv.Atoi(strings.TrimSpace(out))
+	framework.ExpectNoError(err, "unexpected output of getconf PAGESIZE: %q", out)
+	return defaultFuseMaxPages * pageSizeBytes / chunkSize1MiBBytes
+}
+
 func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.TestDriver, pattern storageframework.TestPattern) {
 	type local struct {
 		config         *storageframework.PerTestConfig
@@ -483,15 +497,28 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		init(specs.EnableKernelParamsPrefix)
 		defer cleanup()
 
-		ginkgo.By("Configuring and setting up test pod with trace logging")
-		tPod := setupAndDeployTestPod(ctx, f, l.volumeResource, false /* needsFuseConnections */, "enable-kernel-reader=true,node_fuse_max_request_limit_kb=0,logging:severity:trace")
+		// GCSFuse asks for 32MiB requests here, which is above the kernel default on every page size,
+		// so that the effect of node_fuse_max_request_limit_kb=0 shows on 4KiB, 16KiB and 64KiB page nodes.
+		ginkgo.By("Configuring and deploying test pod with a 32MiB GCSFuse request size, node_fuse_max_request_limit_kb=0 and trace logging")
+		tPod := specs.NewTestPod(f.ClientSet, f.Namespace)
+		tPod.SetupVolume(l.volumeResource, volumeName, mountPath, false,
+			fmt.Sprintf("enable-kernel-reader=true,node_fuse_max_request_limit_kb=0,file-system:fuse-max-request-size-kb:%d,logging:severity:trace", requestSize32MiBInKiB))
+		tPod.SetupTmpVolumeMount(tmpMountPath)
+		tPod.SetResource("100m", "50Mi", "100Mi")
 		defer tPod.Cleanup(ctx)
+
+		tPod.Create(ctx)
+		tPod.WaitForRunning(ctx)
+		tPod.VerifyExecInPodSucceed(f, specs.TesterContainerName, fmt.Sprintf("mountpoint %q", mountPath))
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
 
-		// With node_fuse_max_request_limit_kb=0, both write and read I/O stay capped at 1MiB blocks.
-		ginkgo.By("Write and read a 16MiB file and verify 1MiB write and read I/O in sidecar logs")
-		verifyFuseIO(f, tPod, mountPath, bucketName, fuseIOExpectation{fileSizeMiB: testFileSizeMiB, writeOpSizeMiB: 1, readOpSizeMiB: 1})
+		// With node_fuse_max_request_limit_kb=0 the driver does not raise the kernel's FUSE request size
+		// limit, so reads stay capped at the kernel default instead of the 32MiB that GCSFuse asks for.
+		// Writes arrive in 1MiB blocks.
+		want := fuseIOExpectation{fileSizeMiB: testFileSize32MiB, writeOpSizeMiB: 1, readOpSizeMiB: min(testFileSize32MiB, defaultMaxFuseRequestMiB(f, tPod))}
+		ginkgo.By("Write and read a 32MiB file and verify 1MiB write I/O and read I/O capped at the kernel default request size in sidecar logs")
+		verifyFuseIO(f, tPod, mountPath, bucketName, want)
 	})
 
 	ginkgo.It("should verify enabling kernel reader results in 16MiB readFile I/O", func() {
@@ -508,11 +535,12 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
 
-		// Writes arrive in 1MiB blocks and the read in a single 16MiB block. The read falls back to
-		// 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
+		// Writes arrive in 1MiB blocks and the read in a single 16MiB block. When
+		// /proc/sys/fs/fuse/max_pages_limit is unsupported on the node the driver cannot raise the
+		// kernel's FUSE request size limit, so the read stays capped at the kernel default.
 		want := fuseIOExpectation{fileSizeMiB: testFileSizeMiB, writeOpSizeMiB: 1, readOpSizeMiB: testFileSizeMiB}
 		if !isFuseMaxPagesLimitSupported(f, tPod) {
-			want.readOpSizeMiB = 1
+			want.readOpSizeMiB = min(want.fileSizeMiB, defaultMaxFuseRequestMiB(f, tPod))
 		}
 		ginkgo.By("Write and read a 16MiB file and verify write and read I/O in sidecar logs")
 		verifyFuseIO(f, tPod, mountPath, bucketName, want)
@@ -540,11 +568,12 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 
 		bucketName := l.volumeResource.VolSource.CSI.VolumeAttributes["bucketName"]
 
-		// Writes arrive in 1MiB blocks and the read in a single 32MiB block. The read falls back to
-		// 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported on the node.
+		// Writes arrive in 1MiB blocks and the read in a single 32MiB block. When
+		// /proc/sys/fs/fuse/max_pages_limit is unsupported on the node the driver cannot raise the
+		// kernel's FUSE request size limit, so the read stays capped at the kernel default.
 		want := fuseIOExpectation{fileSizeMiB: testFileSize32MiB, writeOpSizeMiB: 1, readOpSizeMiB: testFileSize32MiB}
 		if !isFuseMaxPagesLimitSupported(f, tPod) {
-			want.readOpSizeMiB = 1
+			want.readOpSizeMiB = min(want.fileSizeMiB, defaultMaxFuseRequestMiB(f, tPod))
 		}
 		ginkgo.By("Write and read a 32MiB file and verify write and read I/O in sidecar logs")
 		verifyFuseIO(f, tPod, mountPath, bucketName, want)
@@ -591,11 +620,14 @@ func (t *gcsFuseCSIKernelParamsTestSuite) DefineTests(driver storageframework.Te
 		bucketName32 := volumeResource2.VolSource.CSI.VolumeAttributes["bucketName"]
 
 		// On each volume, writes arrive in 1MiB blocks and the read in a single block of the file
-		// size. Reads fall back to 1MiB blocks when /proc/sys/fs/fuse/max_pages_limit is unsupported.
+		// size. When /proc/sys/fs/fuse/max_pages_limit is unsupported on the node the driver cannot
+		// raise the kernel's FUSE request size limit, so reads stay capped at the kernel default.
 		want16 := fuseIOExpectation{fileSizeMiB: testFileSizeMiB, writeOpSizeMiB: 1, readOpSizeMiB: testFileSizeMiB}
 		want32 := fuseIOExpectation{fileSizeMiB: testFileSize32MiB, writeOpSizeMiB: 1, readOpSizeMiB: testFileSize32MiB}
 		if !isFuseMaxPagesLimitSupported(f, tPod) {
-			want16.readOpSizeMiB, want32.readOpSizeMiB = 1, 1
+			defaultMaxMiB := defaultMaxFuseRequestMiB(f, tPod)
+			want16.readOpSizeMiB = min(want16.fileSizeMiB, defaultMaxMiB)
+			want32.readOpSizeMiB = min(want32.fileSizeMiB, defaultMaxMiB)
 		}
 
 		ginkgo.By("Write 16MiB to Volume 1 (vol-16mib) and verify write and read logs")
