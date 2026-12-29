@@ -108,6 +108,7 @@ type FakeClientset struct {
 	GetPodErr         error
 	GetPodTemplateErr error
 	GetPVErr          error
+	GetSCErr          error
 }
 
 func NewFakeClientset() *FakeClientset {
@@ -170,6 +171,10 @@ func (c *FakeClientset) CreatePod(podConfig FakePodConfig) {
 		},
 		Spec: corev1.PodSpec{
 			Containers: func() []corev1.Container {
+				profileMounts := []corev1.VolumeMount{
+					webhook.EphemeralFileCacheVolumeMount,
+					webhook.RamFileCacheVolumeMount,
+				}
 				if podConfig.IsMounterPod {
 					return []corev1.Container{
 						{
@@ -178,12 +183,13 @@ func (c *FakeClientset) CreatePod(podConfig FakePodConfig) {
 							Resources: corev1.ResourceRequirements{
 								Limits: podConfig.SidecarLimits,
 							},
+							VolumeMounts: profileMounts,
 						},
 					}
 				}
-				return []corev1.Container{
-					webhook.GetSidecarContainerSpec(config, nil /*credentialConfig*/),
-				}
+				sidecar := webhook.GetSidecarContainerSpec(config, nil /*credentialConfig*/)
+				sidecar.VolumeMounts = append(sidecar.VolumeMounts, profileMounts...)
+				return []corev1.Container{sidecar}
 			}(),
 			Volumes: webhook.GetSidecarContainerVolumeSpec(),
 		},
@@ -418,6 +424,9 @@ func (c *FakeClientset) GetSC(name string) (*storagev1.StorageClass, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	if c.GetSCErr != nil {
+		return nil, c.GetSCErr
+	}
 	if sc, ok := c.fakeSCs[name]; ok {
 		return sc, nil
 	}

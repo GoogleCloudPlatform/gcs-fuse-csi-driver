@@ -282,3 +282,26 @@ func TestAttributeWithSCFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestIsBuiltInProfile(t *testing.T) {
+	testCases := []struct {
+		name   string
+		scName string
+		want   bool
+	}{
+		{name: "training", scName: "gcsfusecsi-training", want: true},
+		{name: "serving", scName: "gcsfusecsi-serving", want: true},
+		{name: "checkpointing", scName: "gcsfusecsi-checkpointing", want: true},
+		{name: "custom", scName: "gcsfusecsi-custom", want: false},
+		{name: "standard", scName: "standard", want: false},
+		{name: "empty", scName: "", want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsBuiltInProfile(tc.scName); got != tc.want {
+				t.Errorf("IsBuiltInProfile(%q) = %t, want %t", tc.scName, got, tc.want)
+			}
+		})
+	}
+}

@@ -705,7 +705,7 @@ func (s *Scanner) syncPod(ctx context.Context, key string) error {
 
 		sc, err := s.getStorageClass(pv)
 		if err != nil {
-			return status.Errorf(codes.Internal, "failed to get StorageClass for PV %q: %v", key, err)
+			return err
 		}
 
 		bucketI, _, err := s.checkPVRelevance(ctx, pv, sc)
@@ -931,7 +931,7 @@ func (s *Scanner) syncPV(ctx context.Context, key string) error {
 
 	sc, err := s.getStorageClass(pv)
 	if err != nil {
-		return status.Errorf(codes.Internal, "failed to get StorageClass for PV %q: %v", key, err)
+		return err
 	}
 	// Skip PVs that are not relevant, e.g. PVs that don't use the gcsfuse profiles feature or
 	// that have been scanned too recently.
@@ -1968,7 +1968,11 @@ func (s *Scanner) getStorageClass(pv *v1.PersistentVolume) (*storagev1.StorageCl
 	sc, err := s.config.K8SClients.GetSC(scName)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("failed to get StorageClass %q: %w", scName, err)
+			return nil, status.Errorf(codes.Internal, "failed to get StorageClass %q for PV %q: %v", scName, pv.Name, err)
+		}
+		// Built-in StorageClasses can briefly disappear during upgrades.
+		if profilesutil.IsBuiltInProfile(scName) {
+			return nil, fmt.Errorf("%w: waiting for built-in StorageClass %q for PV %q", errRequeueNeeded, scName, pv.Name)
 		}
 		// If the customer specifies a "dummy" StorageClass, this must be handled gracefully. Example:
 		// https://cloud.google.com/kubernetes-engine/docs/how-to/cloud-storage-fuse-csi-driver-pv#create-a-persistentvolume

@@ -6308,6 +6308,8 @@ func TestNodePublishVolumeProfilesV2(t *testing.T) {
 		scMountOptions     []string
 		volumeContext      map[string]string
 		failOnGetPV        bool
+		getSCErr           error
+		wantErrCode        codes.Code
 		zonalBucket        bool
 		skipCreateBucket   bool
 		cachedLocationType string
@@ -6343,6 +6345,13 @@ func TestNodePublishVolumeProfilesV2(t *testing.T) {
 			},
 			failOnGetPV:   true,
 			wantNoProfile: true,
+		},
+		{
+			name:          "missing built-in StorageClass - should return Unavailable",
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "gcsfusecsi-training"},
+			failOnGetPV:   true,
+			getSCErr:      apierrors.NewNotFound(schema.GroupResource{Group: "storage.k8s.io", Resource: "storageclasses"}, "gcsfusecsi-training"),
+			wantErrCode:   codes.Unavailable,
 		},
 	}
 
@@ -6399,10 +6408,18 @@ func TestNodePublishVolumeProfilesV2(t *testing.T) {
 			if tc.failOnGetPV {
 				fakeClient.GetPVErr = errors.New("unexpected GetPV call")
 			}
+			fakeClient.GetSCErr = tc.getSCErr
 			if tc.cachedLocationType != "" {
 				ns.volumeStateStore.Store(testTargetPath, &util.VolumeState{BucketAccessCheckPassed: true, BucketLocationType: tc.cachedLocationType})
 			}
-			if _, err := ns.NodePublishVolume(context.Background(), req); err != nil {
+			_, err := ns.NodePublishVolume(context.Background(), req)
+			if tc.wantErrCode != codes.OK {
+				if status.Code(err) != tc.wantErrCode {
+					t.Fatalf("NodePublishVolume() code = %v, want %v (err: %v)", status.Code(err), tc.wantErrCode, err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("NodePublishVolume() error = %v", err)
 			}
 

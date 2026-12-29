@@ -880,6 +880,29 @@ func TestSyncPV(t *testing.T) {
 	}
 }
 
+func TestSyncPVMissingStorageClass(t *testing.T) {
+	testCases := []struct {
+		name             string
+		scName           string
+		enableProfilesV2 bool
+		wantErr          error
+	}{
+		{name: "V1 missing built-in StorageClass - should requeue", scName: putil.BuiltInProfileTrainingSC, wantErr: errRequeueNeeded},
+		{name: "V2 missing built-in StorageClass - should requeue", scName: putil.BuiltInProfileServingSC, enableProfilesV2: true, wantErr: errRequeueNeeded},
+		{name: "Missing custom StorageClass - should skip", scName: testSCName},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := createPV(testPVName, tc.scName, testBucketName, csiDriverName, nil, nil, nil)
+			f := newTestFixture(t, pv)
+			f.scanner.config.EnableProfilesV2 = tc.enableProfilesV2
+			if err := f.scanner.syncPV(t.Context(), pv.Name); !errors.Is(err, tc.wantErr) {
+				t.Errorf("syncPV(%q) error = %v, want %v", pv.Name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestSyncPod tests the syncPod function.
 func TestSyncPod(t *testing.T) {
 	// Common resources
@@ -980,6 +1003,15 @@ func TestSyncPod(t *testing.T) {
 			expectRequeueErr: true,
 		},
 		{
+			name: "Pod with missing built-in StorageClass - should keep the gate and requeue",
+			pod:  createPod(testPodName, testNamespace, []v1.Volume{volRelevant}, podLabels, true),
+			initialObjects: []runtime.Object{
+				createPV(testPVName, putil.BuiltInProfileTrainingSC, testBucketName, csiDriverName, nil, nil, nil),
+				createPVC(testPVCName, testNamespace, testPVName, putil.BuiltInProfileTrainingSC),
+			},
+			expectRequeueErr: true,
+		},
+		{
 			name:              "Pod with Override PV - Should remove gate",
 			pod:               createPod(testPodName, testNamespace, []v1.Volume{volOverride}, podLabels, true),
 			initialObjects:    []runtime.Object{pvOverride, scValid, pvcBoundOverride},
@@ -1016,7 +1048,7 @@ func TestSyncPod(t *testing.T) {
 				}
 			}
 
-			if tc.expectGateRemoved {
+			if tc.expectGateRemoved || tc.expectRequeueErr {
 				updatedPod, err := f.kubeClient.CoreV1().Pods(testNamespace).Get(context.Background(), testPodName, metav1.GetOptions{})
 				if err != nil {
 					t.Fatalf("Failed to get Pod: %v", err)
@@ -1028,8 +1060,8 @@ func TestSyncPod(t *testing.T) {
 						break
 					}
 				}
-				if gateExists {
-					t.Errorf("Scheduling gate %q was not removed from Pod %q", schedulingGateName, key)
+				if removed := !gateExists; removed != tc.expectGateRemoved {
+					t.Errorf("Pod %q scheduling gate removed = %t, want %t", key, removed, tc.expectGateRemoved)
 				}
 			}
 		})

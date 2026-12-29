@@ -32,6 +32,8 @@ import (
 	putil "github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/profiles/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -263,12 +265,14 @@ func TestBuildProfileConfig(t *testing.T) {
 		volumeContext map[string]string
 		isEphemeral   bool
 		getPVErr      error
+		getSCErr      error
 		pvConfig      clientset.FakePVConfig
 		scConfig      clientset.FakeSCConfig
 		nodeName      string
 		nodeConfig    clientset.FakeNodeConfig
 		podConfig     clientset.FakePodConfig
 		wantErr       bool
+		wantErrCode   codes.Code
 		wantConfig    *ProfileConfig
 	}{
 		{
@@ -334,6 +338,8 @@ func TestBuildProfileConfig(t *testing.T) {
 						memoryBytes:           1024 * 1024 * 1024,
 						ephemeralStorageBytes: 10 * 1024 * 1024 * 1024,
 					},
+					hasEphemeralFileCacheMount: true,
+					hasRAMFileCacheMount:       true,
 				},
 			},
 		},
@@ -404,7 +410,8 @@ func TestBuildProfileConfig(t *testing.T) {
 				},
 				podDetails: &podDetails{
 					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
-					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					containerLimits:            &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true,
 				},
 			},
 		},
@@ -447,7 +454,8 @@ func TestBuildProfileConfig(t *testing.T) {
 				},
 				podDetails: &podDetails{
 					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
-					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					containerLimits:            &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true,
 				},
 			},
 		},
@@ -471,7 +479,8 @@ func TestBuildProfileConfig(t *testing.T) {
 				},
 				podDetails: &podDetails{
 					namespace: "default", name: "test-pod", containerName: webhook.GcsFuseSidecarName,
-					containerLimits: &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					containerLimits:            &parsedResourceList{memoryBytes: 1024 * 1024 * 1024, ephemeralStorageBytes: 10 * 1024 * 1024 * 1024},
+					hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true,
 				},
 			},
 		},
@@ -519,6 +528,33 @@ func TestBuildProfileConfig(t *testing.T) {
 			podConfig:     NewPodConfigBuilder().Build(),
 			wantConfig:    nil,
 		},
+		{
+			name:          "missing built-in StorageClass in V2 - should return Unavailable",
+			v2Flag:        true,
+			targetPath:    testTargetPath,
+			getPVErr:      errUnexpectedGetPV,
+			getSCErr:      apierrors.NewNotFound(storagev1.Resource("storageclasses"), "gcsfusecsi-training"),
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "gcsfusecsi-training"},
+			wantErr:       true,
+			wantErrCode:   codes.Unavailable,
+		},
+		{
+			name:        "missing built-in StorageClass in V1 - should return Unavailable",
+			targetPath:  testTargetPath,
+			getSCErr:    apierrors.NewNotFound(storagev1.Resource("storageclasses"), "gcsfusecsi-serving"),
+			pvConfig:    clientset.FakePVConfig{Name: "test-pv", SCName: "gcsfusecsi-serving"},
+			wantErr:     true,
+			wantErrCode: codes.Unavailable,
+		},
+		{
+			name:          "missing non-built-in StorageClass - should return nil",
+			v2Flag:        true,
+			targetPath:    testTargetPath,
+			getPVErr:      errUnexpectedGetPV,
+			getSCErr:      apierrors.NewNotFound(storagev1.Resource("storageclasses"), "custom-missing"),
+			volumeContext: map[string]string{webhook.GcsfuseStorageClassNameVolumeAttribute: "custom-missing"},
+			wantConfig:    nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -544,6 +580,7 @@ func TestBuildProfileConfig(t *testing.T) {
 			}
 
 			fakeClient.GetPVErr = tt.getPVErr
+			fakeClient.GetSCErr = tt.getSCErr
 
 			got, err := BuildProfileConfig(&BuildProfileConfigParams{
 				TargetPath:          tt.targetPath,
@@ -561,6 +598,9 @@ func TestBuildProfileConfig(t *testing.T) {
 			}
 
 			if tt.wantErr {
+				if tt.wantErrCode != codes.OK && status.Code(err) != tt.wantErrCode {
+					t.Errorf("BuildProfileConfig() code = %v, want %v (err: %v)", status.Code(err), tt.wantErrCode, err)
+				}
 				return
 			}
 
@@ -765,6 +805,51 @@ func TestBuildPodDetails(t *testing.T) {
 				containerName:   webhook.GcsFuseSidecarName,
 				containerLimits: &parsedResourceList{}, // Expect empty
 			},
+		},
+		{
+			name: "TestBuildPodDetails - Should record file cache volume mounts by MountPath",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "cache-pod", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{{
+						Name: webhook.GcsFuseSidecarName,
+						VolumeMounts: []corev1.VolumeMount{
+							{Name: "custom-ephemeral-name", MountPath: webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath},
+							{Name: "custom-ram-name", MountPath: webhook.SidecarContainerFileCacheRamDiskVolumeMountPath},
+						},
+					}},
+				},
+			},
+			isInitContainer: true,
+			want: &podDetails{
+				namespace:                  "default",
+				name:                       "cache-pod",
+				containerName:              webhook.GcsFuseSidecarName,
+				containerLimits:            &parsedResourceList{},
+				hasEphemeralFileCacheMount: true,
+				hasRAMFileCacheMount:       true,
+			},
+		},
+		{
+			name: "TestBuildPodDetails - Should ignore read-only mounts and accept a trailing slash",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name: webhook.GcsFuseSidecarName,
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "ephemeral", MountPath: webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath, ReadOnly: true},
+						{Name: "ram", MountPath: webhook.SidecarContainerFileCacheRamDiskVolumeMountPath + "/"},
+					},
+				}},
+			}},
+			want: &podDetails{
+				containerName:        webhook.GcsFuseSidecarName,
+				containerLimits:      &parsedResourceList{},
+				hasRAMFileCacheMount: true,
+			},
+		},
+		{
+			name:    "TestBuildPodDetails - Should return an error for a nil Pod",
+			wantErr: true,
 		},
 	}
 
@@ -1402,57 +1487,59 @@ func TestIsTpuNodeByResource(t *testing.T) {
 	}
 }
 
-func TestGetContainerResourceRequirements(t *testing.T) {
+func TestFindContainer(t *testing.T) {
 	limits := corev1.ResourceList{
 		corev1.ResourceMemory:           resource.MustParse("1Gi"),
 		corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
 	}
+	sidecarContainer := corev1.Container{Name: webhook.GcsFuseSidecarName, Resources: corev1.ResourceRequirements{Limits: limits}}
+	mounterContainer := corev1.Container{Name: util.MounterPodNamePrefix, Resources: corev1.ResourceRequirements{Limits: limits}}
 	tests := []struct {
 		name            string
 		pod             *corev1.Pod
-		want            corev1.ResourceRequirements
+		want            *corev1.Container
 		isInitContainer bool
 		containerName   string
 	}{
 		{
-			name: "TestGetContainerResourceRequirements - Should find sidecar in InitContainers",
+			name: "TestFindContainer - Should find sidecar in InitContainers",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: webhook.GcsFuseSidecarName, Resources: corev1.ResourceRequirements{Limits: limits}}},
+				InitContainers: []corev1.Container{sidecarContainer},
 			}},
 			isInitContainer: true,
 			containerName:   webhook.GcsFuseSidecarName,
-			want:            corev1.ResourceRequirements{Limits: limits},
+			want:            &sidecarContainer,
 		},
 		{
-			name: "TestGetContainerResourceRequirements - Should find sidecar in Containers",
+			name: "TestFindContainer - Should find sidecar in Containers",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: webhook.GcsFuseSidecarName, Resources: corev1.ResourceRequirements{Limits: limits}}},
+				Containers: []corev1.Container{sidecarContainer},
 			}},
 			isInitContainer: false,
 			containerName:   webhook.GcsFuseSidecarName,
-			want:            corev1.ResourceRequirements{Limits: limits},
+			want:            &sidecarContainer,
 		},
 		{
-			name: "TestGetContainerResourceRequirements - Should find mounter in Containers",
+			name: "TestFindContainer - Should find mounter in Containers",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: util.MounterPodNamePrefix, Resources: corev1.ResourceRequirements{Limits: limits}}},
+				Containers: []corev1.Container{mounterContainer},
 			}},
 			isInitContainer: false,
 			containerName:   util.MounterPodNamePrefix,
-			want:            corev1.ResourceRequirements{Limits: limits},
+			want:            &mounterContainer,
 		},
 		{
-			name:          "TestGetContainerResourceRequirements - Should return empty for nil pod",
+			name:          "TestFindContainer - Should return nil for nil pod",
 			pod:           nil,
 			containerName: webhook.GcsFuseSidecarName,
-			want:          corev1.ResourceRequirements{},
+			want:          nil,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := getContainerResourceRequirements(tt.isInitContainer, tt.pod, tt.containerName); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("getContainerResourceRequirements() = %v, want %v", got, tt.want)
+			if got := findContainer(tt.isInitContainer, tt.pod, tt.containerName); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("findContainer() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -2023,10 +2110,48 @@ func TestRecommendFileCacheSizeAndMedium(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name:              "Missing ephemeral mount with RAM mount present - Should fall back to RAM",
+			cacheRequirements: &cacheRequirements{fileCacheBytes: fileCacheReq},
+			config: &ProfileConfig{
+				nodeDetails: &nodeDetails{nodeType: nodeTypeGPU, hasLocalSSDEphemeralStorageAnnotation: true},
+				scDetails:   &scDetails{fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumLSSD, util.MediumRAM}}},
+				podDetails:  &podDetails{hasRAMFileCacheMount: true},
+			},
+			memoryBudget:           20 * mib,
+			ephemeralStorageBudget: 20 * mib,
+			wantSize:               fileCacheReq,
+			wantMedium:             util.MediumRAM,
+		},
+		{
+			name:              "V1 TPU LSSD fallback without RAM mount - Should disable file cache",
+			cacheRequirements: &cacheRequirements{fileCacheBytes: fileCacheReq},
+			config: &ProfileConfig{
+				nodeDetails: &nodeDetails{nodeType: nodeTypeTPU},
+				scDetails:   &scDetails{fileCacheMediumPriority: map[string][]string{nodeTypeTPU: {util.MediumLSSD}}},
+				podDetails:  &podDetails{hasEphemeralFileCacheMount: true},
+			},
+			memoryBudget:           20 * mib,
+			ephemeralStorageBudget: 20 * mib,
+		},
+		{
+			name:              "Missing both file cache mounts - Should disable file cache",
+			cacheRequirements: &cacheRequirements{fileCacheBytes: fileCacheReq},
+			config: &ProfileConfig{
+				nodeDetails: &nodeDetails{nodeType: nodeTypeGPU, hasLocalSSDEphemeralStorageAnnotation: true},
+				scDetails:   &scDetails{fileCacheMediumPriority: map[string][]string{nodeTypeGPU: {util.MediumRAM, util.MediumLSSD}}},
+				podDetails:  &podDetails{},
+			},
+			memoryBudget:           20 * mib,
+			ephemeralStorageBudget: 20 * mib,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.config != nil && tt.config.podDetails == nil {
+				tt.config.podDetails = &podDetails{hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true}
+			}
 			gotSize, gotMedium, err := recommendFileCacheSizeAndMedium(tt.cacheRequirements.fileCacheBytes, nil, tt.config, tt.memoryBudget, tt.ephemeralStorageBudget)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("recommendFileCacheSizeAndMedium() error = %v, wantErr %v", err, tt.wantErr)
@@ -2052,7 +2177,7 @@ func TestRecommendCacheConfigs(t *testing.T) {
 	defaultPV := &pvDetails{numObjects: 50000, totalSizeBytes: reqFile}
 	smallPV := &pvDetails{numObjects: 1, totalSizeBytes: reqFile}
 	defaultSC := &scDetails{fuseMemoryAllocatableFactor: 1.0, fuseEphemeralStorageAllocatableFactor: 1.0}
-	defaultPod := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, name: "test-pod"}
+	defaultPod := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, name: "test-pod", hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true}
 	defaultNode := &nodeDetails{nodeType: "general_purpose", name: "test-node"}
 	newV2Config := func(locType string, edit func(*ProfileConfig)) *ProfileConfig {
 		c := &ProfileConfig{
@@ -2062,7 +2187,7 @@ func TestRecommendCacheConfigs(t *testing.T) {
 				nodeType: nodeTypeGPU, nodeAllocatables: &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
 				hasLocalSSDEphemeralStorageAnnotation: true, name: "test-gpu-lssd-node",
 			},
-			podDetails: &podDetails{containerLimits: &parsedResourceList{}, name: "test-pod"},
+			podDetails: &podDetails{containerLimits: &parsedResourceList{}, name: "test-pod", hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true},
 		}
 		if edit != nil {
 			edit(c)
@@ -2297,6 +2422,7 @@ func TestRecommendCacheConfigs(t *testing.T) {
 		{name: "profiles V2 GPU with local SSD and regional bucket - should recommend lssd file cache", config: newV2Config("region", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib, fileCacheBytes: 200 * mib, fileCacheMedium: util.MediumLSSD}},
 		{name: "profiles V2 CPU node - should disable file cache", config: newV2Config("", func(c *ProfileConfig) { c.nodeDetails.nodeType = nodeTypeGeneralPurpose }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 GPU without local SSD - should disable file cache", config: newV2Config("region", func(c *ProfileConfig) { c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation = false }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
+		{name: "profiles V2 GPU without ephemeral file cache mount - should disable file cache", config: newV2Config("region", func(c *ProfileConfig) { c.podDetails.hasEphemeralFileCacheMount = false }), want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 GPU with local SSD and zonal bucket - should disable file cache", config: newV2Config("zone", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 GPU with local SSD and unknown location type - should disable file cache", config: newV2Config("", nil), wantNeedsLoc: true, want: &recommendation{metadataStatCacheBytes: 100 * mib}},
 		{name: "profiles V2 priority with only ram - should disable file cache", config: newV2Config("", func(c *ProfileConfig) {
@@ -2351,7 +2477,7 @@ func TestMergeRecommendedMountOptionsOnMissingKeys(t *testing.T) {
 		fuseEphemeralStorageAllocatableFactor: 1.0,
 		fileCacheMediumPriority:               map[string][]string{nodeTypeGPU: {util.MediumRAM, util.MediumLSSD}},
 	}
-	basePod := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, name: "test-pod"}
+	basePod := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, name: "test-pod", hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true}
 	podWithCustomCache := &podDetails{containerLimits: &parsedResourceList{memoryBytes: 0, ephemeralStorageBytes: 0}, labels: map[string]string{"gke-gcsfuse/cache-created-by-user": "true"}, name: "test-pod"}
 	baseNode := &nodeDetails{nodeType: "general_purpose", name: "test-node"}
 
@@ -3243,7 +3369,7 @@ func newTestLSSDProfileConfig(useV2 bool, locationType string) *ProfileConfig {
 			nodeAllocatables:                      &parsedResourceList{memoryBytes: 100 * mib, ephemeralStorageBytes: 200 * mib},
 			hasLocalSSDEphemeralStorageAnnotation: true,
 		},
-		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", containerLimits: &parsedResourceList{}},
+		podDetails: &podDetails{name: "test-pod", namespace: "test-ns", containerLimits: &parsedResourceList{}, hasEphemeralFileCacheMount: true, hasRAMFileCacheMount: true},
 	}
 }
 
