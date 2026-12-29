@@ -60,11 +60,12 @@ type FakeSCConfig struct {
 }
 
 type FakeClientset struct {
-	fakePod  *corev1.Pod
-	fakeNode *corev1.Node
-	fakePVs  map[string]*corev1.PersistentVolume
-	fakePVCs map[string]*corev1.PersistentVolumeClaim
-	fakeSCs  map[string]*storagev1.StorageClass
+	fakePod   *corev1.Pod
+	fakeNode  *corev1.Node
+	fakePVs   map[string]*corev1.PersistentVolume
+	fakePVCs  map[string]*corev1.PersistentVolumeClaim
+	fakeSCs   map[string]*storagev1.StorageClass
+	GetPodErr error
 }
 
 func NewFakeClientset() *FakeClientset {
@@ -204,10 +205,17 @@ func (c *FakeClientset) AddPodVolumes(volumes []corev1.Volume) {
 }
 
 func (c *FakeClientset) GetPod(namespace, name string) (*corev1.Pod, error) {
+	if c.GetPodErr != nil {
+		return nil, c.GetPodErr
+	}
 	c.fakePod.ObjectMeta.Name = name
 	c.fakePod.ObjectMeta.Namespace = namespace
 
 	return c.fakePod, nil
+}
+
+func (c *FakeClientset) GetPodWithFallback(namespace, name string) (*corev1.Pod, error) {
+	return c.GetPod(namespace, name)
 }
 
 func (c *FakeClientset) GetNode(name string) (*corev1.Node, error) {

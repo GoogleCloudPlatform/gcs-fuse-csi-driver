@@ -17,16 +17,24 @@ limitations under the License.
 package clientset
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestConfigurePVLister(t *testing.T) {
@@ -102,4 +110,444 @@ func TestConfigurePVLister(t *testing.T) {
 	if diff := cmp.Diff(wantPVNames, gotPVNames, cmpopts.SortSlices(less)); diff != "" {
 		t.Errorf("ListPVs() PV names mismatch (-want +got):\n%s", diff)
 	}
+}
+
+func TestConfigurePodLister(t *testing.T) {
+	t.Parallel()
+
+	wantAnnotations := map[string]string{
+		webhook.GcsFuseVolumeEnableAnnotation: "true",
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-pod",
+			Namespace:   "test-ns",
+			Annotations: wantAnnotations,
+			ManagedFields: []metav1.ManagedFieldsEntry{
+				{Manager: "kubelet"},
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:    "test-node",
+			HostNetwork: true,
+			Containers: []corev1.Container{
+				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-regular-container-image"},
+				{Name: "app", Image: "app-image-should-be-trimmed"},
+			},
+			InitContainers: []corev1.Container{
+				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-image"},
+				{Name: "istio-init", Image: "istio-proxyv2-image"},
+			},
+		},
+	}
+
+	fakeClient := fake.NewSimpleClientset(pod)
+	c := &Clientset{
+		k8sClients:    fakeClient,
+		runController: false,
+	}
+	c.ConfigurePodLister(t.Context(), "test-node")
+
+	gotPod, err := c.GetPod("test-ns", "test-pod")
+	if err != nil {
+		t.Fatalf("c.GetPod unexpected error: %v", err)
+	}
+	if gotPod.ManagedFields != nil {
+		t.Errorf("expected ManagedFields to be trimmed, got %+v", gotPod.ManagedFields)
+	}
+	if gotPod.Spec.NodeName != "test-node" {
+		t.Errorf("got NodeName %q, want %q", gotPod.Spec.NodeName, "test-node")
+	}
+	if !gotPod.Spec.HostNetwork {
+		t.Errorf("expected HostNetwork to be preserved")
+	}
+
+	foundRegularSidecar := false
+	foundAppContainer := false
+	for _, cont := range gotPod.Spec.Containers {
+		if cont.Name == webhook.GcsFuseSidecarName {
+			foundRegularSidecar = true
+			if cont.Image != "sidecar-regular-container-image" {
+				t.Errorf("got regular sidecar image %q, want %q", cont.Image, "sidecar-regular-container-image")
+			}
+		}
+		if cont.Name == "app" {
+			foundAppContainer = true
+			if cont.Image != "" {
+				t.Errorf("got app container image %q, want empty string (trimmed)", cont.Image)
+			}
+		}
+	}
+	if !foundRegularSidecar {
+		t.Errorf("expected non-native sidecar in Spec.Containers to be preserved")
+	}
+	if !foundAppContainer {
+		t.Errorf("expected app container in Spec.Containers to be present")
+	}
+
+	if len(gotPod.Spec.InitContainers) != 2 ||
+		gotPod.Spec.InitContainers[0].Image != "sidecar-image" ||
+		gotPod.Spec.InitContainers[1].Image != "" {
+		t.Errorf("unexpected trimmed InitContainers: %+v", gotPod.Spec.InitContainers)
+	}
+	if diff := cmp.Diff(wantAnnotations, gotPod.Annotations); diff != "" {
+		t.Errorf("got Annotations mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func newWatchLaggedNodeClientset(t *testing.T, nodeName string) (*Clientset, *fake.Clientset) {
+	t.Helper()
+
+	fakeClient := fake.NewSimpleClientset()
+	fakeWatch := watch.NewFake()
+	t.Cleanup(fakeWatch.Stop)
+	fakeClient.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		return true, fakeWatch, nil
+	})
+
+	c := &Clientset{
+		k8sClients:    fakeClient,
+		runController: false,
+	}
+	c.ConfigurePodLister(t.Context(), nodeName)
+	return c, fakeClient
+}
+
+func TestGetPodFallbackSingleflight(t *testing.T) {
+	t.Parallel()
+
+	c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+
+	wantAnnotations := map[string]string{
+		webhook.GcsFuseVolumeEnableAnnotation: "true",
+	}
+	laggedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "lagged-pod",
+			Namespace:   "test-ns",
+			Annotations: wantAnnotations,
+			ManagedFields: []metav1.ManagedFieldsEntry{
+				{Manager: "kubelet"},
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "test-node",
+			Containers: []corev1.Container{
+				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-regular-container-image"},
+				{Name: "app", Image: "app-image-should-be-trimmed"},
+			},
+			InitContainers: []corev1.Container{
+				{Name: webhook.GcsFuseSidecarName, Image: "sidecar-image"},
+				{Name: "istio-init", Image: "istio-image-should-be-trimmed"},
+			},
+		},
+	}
+	if err := fakeClient.Tracker().Add(laggedPod); err != nil {
+		t.Fatalf("failed to add lagged pod to tracker: %v", err)
+	}
+
+	var getCalls atomic.Int32
+	var mu sync.Mutex
+	var observedRVs []string
+	firstCallStarted := make(chan struct{})
+	releaseGet := make(chan struct{})
+	var startOnce sync.Once
+
+	fakeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		if ga, ok := action.(interface{ GetGetOptions() metav1.GetOptions }); ok {
+			mu.Lock()
+			observedRVs = append(observedRVs, ga.GetGetOptions().ResourceVersion)
+			mu.Unlock()
+		}
+		startOnce.Do(func() { close(firstCallStarted) })
+		<-releaseGet
+		return false, nil, nil
+	})
+
+	const numCallers = 5
+	gotPods := make([]*corev1.Pod, numCallers)
+	gotErrs := make([]error, numCallers)
+	startBarrier := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(numCallers)
+	for i := range numCallers {
+		go func(idx int) {
+			defer wg.Done()
+			<-startBarrier
+			gotPods[idx], gotErrs[idx] = c.GetPodWithFallback("test-ns", "lagged-pod")
+		}(i)
+	}
+
+	close(startBarrier)
+	<-firstCallStarted
+	// Allow sibling callers to enter singleflight before completing the single API GET.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseGet)
+	wg.Wait()
+
+	for i := range numCallers {
+		if gotErrs[i] != nil {
+			t.Fatalf("caller %d: c.GetPodWithFallback unexpected error: %v", i, gotErrs[i])
+		}
+		if gotPods[i] == nil {
+			t.Fatalf("caller %d: c.GetPodWithFallback returned nil pod", i)
+		}
+		if gotPods[i].Name != "lagged-pod" {
+			t.Errorf("caller %d: got pod name %q, want %q", i, gotPods[i].Name, "lagged-pod")
+		}
+		if gotPods[i].Spec.NodeName != "test-node" {
+			t.Errorf("caller %d: got NodeName %q, want %q", i, gotPods[i].Spec.NodeName, "test-node")
+		}
+		if gotPods[i].ManagedFields != nil {
+			t.Errorf("caller %d: expected ManagedFields to be trimmed, got %+v", i, gotPods[i].ManagedFields)
+		}
+		if len(gotPods[i].Spec.Containers) != 2 ||
+			gotPods[i].Spec.Containers[0].Image != "sidecar-regular-container-image" ||
+			gotPods[i].Spec.Containers[1].Image != "" {
+			t.Errorf("caller %d: unexpected trimmed Containers: %+v", i, gotPods[i].Spec.Containers)
+		}
+		if len(gotPods[i].Spec.InitContainers) != 2 ||
+			gotPods[i].Spec.InitContainers[0].Image != "sidecar-image" ||
+			gotPods[i].Spec.InitContainers[1].Image != "" {
+			t.Errorf("caller %d: unexpected trimmed InitContainers: %+v", i, gotPods[i].Spec.InitContainers)
+		}
+	}
+
+	if got := getCalls.Load(); got != 1 {
+		t.Errorf("got %d API server pod GET calls across %d concurrent callers, want 1", got, numCallers)
+	}
+	if diff := cmp.Diff([]string{"0"}, observedRVs); diff != "" {
+		t.Errorf("observed ResourceVersions mismatch (-want +got):\n%s", diff)
+	}
+
+	// Mutating one caller's returned Pod must not affect other callers.
+	gotPods[0].Annotations["mutated"] = "true"
+	if _, exists := gotPods[1].Annotations["mutated"]; exists {
+		t.Errorf("mutating caller 0 pod leaked into caller 1 pod")
+	}
+
+	// Cache-only GetPod must remain NotFound because fallback intentionally leaves informer store unmutated.
+	if _, err := c.GetPod("test-ns", "lagged-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
+	}
+}
+
+func TestGetPodFallbackWatchCacheMissToQuorumRead(t *testing.T) {
+	t.Parallel()
+
+	c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+
+	laggedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "lagged-pod",
+			Namespace: "test-ns",
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "test-node",
+		},
+	}
+	if err := fakeClient.Tracker().Add(laggedPod); err != nil {
+		t.Fatalf("failed to add lagged pod to tracker: %v", err)
+	}
+
+	var mu sync.Mutex
+	var observedRVs []string
+	fakeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ga, ok := action.(interface{ GetGetOptions() metav1.GetOptions })
+		if !ok {
+			return false, nil, nil
+		}
+		rv := ga.GetGetOptions().ResourceVersion
+		mu.Lock()
+		observedRVs = append(observedRVs, rv)
+		mu.Unlock()
+		if rv == "0" {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "lagged-pod")
+		}
+		return false, nil, nil
+	})
+
+	gotPod, err := c.GetPodWithFallback("test-ns", "lagged-pod")
+	if err != nil {
+		t.Fatalf("c.GetPodWithFallback unexpected error: %v", err)
+	}
+	if gotPod.Name != "lagged-pod" {
+		t.Errorf("got pod name %q, want %q", gotPod.Name, "lagged-pod")
+	}
+	if diff := cmp.Diff([]string{"0", ""}, observedRVs); diff != "" {
+		t.Errorf("observed ResourceVersions mismatch (-want +got):\n%s", diff)
+	}
+
+	// Cache-only GetPod remains NotFound because fallback does not mutate informer store.
+	if _, err := c.GetPod("test-ns", "lagged-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
+	}
+}
+
+func TestGetPodFallbackGenuineNotFound(t *testing.T) {
+	t.Parallel()
+
+	c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+
+	var mu sync.Mutex
+	var observedRVs []string
+	fakeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if ga, ok := action.(interface{ GetGetOptions() metav1.GetOptions }); ok {
+			mu.Lock()
+			observedRVs = append(observedRVs, ga.GetGetOptions().ResourceVersion)
+			mu.Unlock()
+		}
+		return false, nil, nil
+	})
+
+	// Empty namespace or name must return NotFound without issuing an API fallback GET.
+	if _, err := c.GetPodWithFallback("", "missing-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("c.GetPodWithFallback with empty namespace got err %v, want NotFound", err)
+	}
+	if _, err := c.GetPodWithFallback("test-ns", ""); !apierrors.IsNotFound(err) {
+		t.Errorf("c.GetPodWithFallback with empty name got err %v, want NotFound", err)
+	}
+	if len(observedRVs) != 0 {
+		t.Errorf("got %d API GET calls for empty namespace/name, want 0", len(observedRVs))
+	}
+
+	// Missing pod falls back to watch-cache read then quorum read and returns NotFound.
+	if _, err := c.GetPodWithFallback("test-ns", "missing-pod"); !apierrors.IsNotFound(err) {
+		t.Errorf("c.GetPodWithFallback for missing pod got err %v, want NotFound", err)
+	}
+	if diff := cmp.Diff([]string{"0", ""}, observedRVs); diff != "" {
+		t.Errorf("observed ResourceVersions mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGetPodFallbackCacheGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GetPod remains strictly cache-only on miss", func(t *testing.T) {
+		t.Parallel()
+
+		c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+		laggedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "lagged-pod",
+				Namespace: "test-ns",
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "test-node",
+			},
+		}
+		if err := fakeClient.Tracker().Add(laggedPod); err != nil {
+			t.Fatalf("failed to add lagged pod: %v", err)
+		}
+
+		var getCalls atomic.Int32
+		fakeClient.PrependReactor("get", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			getCalls.Add(1)
+			return false, nil, nil
+		})
+
+		if _, err := c.GetPod("test-ns", "lagged-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("cache-only c.GetPod got err %v, want NotFound", err)
+		}
+		if got := getCalls.Load(); got != 0 {
+			t.Errorf("cache-only c.GetPod made %d API GET calls, want 0", got)
+		}
+	})
+
+	t.Run("terminating pod is returned but not cached", func(t *testing.T) {
+		t.Parallel()
+
+		c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+		now := metav1.Now()
+		terminatingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "terminating-pod",
+				Namespace:         "test-ns",
+				DeletionTimestamp: &now,
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "test-node",
+			},
+		}
+		if err := fakeClient.Tracker().Add(terminatingPod); err != nil {
+			t.Fatalf("failed to add terminating pod: %v", err)
+		}
+
+		gotPod, err := c.GetPodWithFallback("test-ns", "terminating-pod")
+		if err != nil {
+			t.Fatalf("c.GetPodWithFallback unexpected error: %v", err)
+		}
+		if gotPod.DeletionTimestamp == nil {
+			t.Errorf("expected DeletionTimestamp to be preserved")
+		}
+		if _, err := c.GetPod("test-ns", "terminating-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
+		}
+	})
+
+	t.Run("pod on another node is returned but not cached", func(t *testing.T) {
+		t.Parallel()
+
+		c, fakeClient := newWatchLaggedNodeClientset(t, "test-node")
+		otherNodePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "other-node-pod",
+				Namespace: "test-ns",
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "other-node",
+			},
+		}
+		if err := fakeClient.Tracker().Add(otherNodePod); err != nil {
+			t.Fatalf("failed to add other-node pod: %v", err)
+		}
+
+		if _, err := c.GetPodWithFallback("test-ns", "other-node-pod"); err != nil {
+			t.Fatalf("c.GetPodWithFallback unexpected error: %v", err)
+		}
+		if _, err := c.GetPod("test-ns", "other-node-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("cache-only c.GetPod got %v, want NotFound", err)
+		}
+	})
+
+	t.Run("controller mode does not call API server fallback", func(t *testing.T) {
+		t.Parallel()
+
+		fakeClient := fake.NewSimpleClientset()
+		fakeWatch := watch.NewFake()
+		t.Cleanup(fakeWatch.Stop)
+		fakeClient.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+			return true, fakeWatch, nil
+		})
+
+		c := &Clientset{
+			k8sClients:    fakeClient,
+			runController: true,
+		}
+		c.ConfigurePodLister(t.Context(), "")
+
+		controllerPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "controller-pod",
+				Namespace: "test-ns",
+			},
+		}
+		if err := fakeClient.Tracker().Add(controllerPod); err != nil {
+			t.Fatalf("failed to add controller pod: %v", err)
+		}
+
+		var getCalls atomic.Int32
+		fakeClient.PrependReactor("get", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			getCalls.Add(1)
+			return false, nil, nil
+		})
+
+		if _, err := c.GetPodWithFallback("test-ns", "controller-pod"); !apierrors.IsNotFound(err) {
+			t.Errorf("controller c.GetPodWithFallback got err %v, want NotFound", err)
+		}
+		if got := getCalls.Load(); got != 0 {
+			t.Errorf("controller mode made %d API GET calls on cache miss, want 0", got)
+		}
+	})
 }
