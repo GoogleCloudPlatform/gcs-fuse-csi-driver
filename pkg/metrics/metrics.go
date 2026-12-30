@@ -19,13 +19,12 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +39,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
@@ -49,7 +49,45 @@ const (
 
 	metricsPath = "/metrics"
 	unixURL     = "http://unix/"
+
+	// maxMetricsResponseBytes is the maximum total HTTP response body size accepted from a single
+	// sidecar metrics scrape to bound node-driver memory.
+	maxMetricsResponseBytes = 4 << 20 // 4 MiB
 )
+
+var errMetricsResponseTooLarge = fmt.Errorf("metrics response exceeds maximum allowed size of %d bytes", maxMetricsResponseBytes)
+
+// limitedMetricsReader enforces a hard cap on bytes read from a sidecar metrics response body,
+// returning errMetricsResponseTooLarge as soon as the stream exceeds limit bytes.
+type limitedMetricsReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func newLimitedMetricsReader(r io.Reader, limit int64) *limitedMetricsReader {
+	return &limitedMetricsReader{r: r, remaining: limit}
+}
+
+func (l *limitedMetricsReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, errMetricsResponseTooLarge
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
+	}
+	n, err := l.r.Read(p)
+	if int64(n) > l.remaining {
+		l.remaining = 0
+		l.exceeded = true
+		return 0, errMetricsResponseTooLarge
+	}
+	l.remaining -= int64(n)
+	return n, err
+}
 
 type Manager interface {
 	InitializeHTTPHandler()
@@ -114,14 +152,8 @@ func (mm *manager) RegisterMetricsCollector(targetPath, podNamespace, podName, b
 		return
 	}
 
-	socketBasePath := util.GetSocketBasePath(targetPath, mm.fuseSocketDir)
-	if err := os.Symlink(emptyDirBasePath, socketBasePath); err != nil && !os.IsExist(err) {
-		klog.Errorf("failed to create symbolic link to path %q: %v", socketBasePath, err)
-		return
-	}
-
 	podUID, volumeName, _ := util.ParsePodIDVolumeFromTargetpath(targetPath)
-	c := NewMetricsCollector(socketBasePath, emptyDirBasePath, podNamespace, podName, podUID, volumeName, map[string]string{
+	c := NewMetricsCollector(emptyDirBasePath, podNamespace, podName, podUID, volumeName, map[string]string{
 		"pod_name":       podName,
 		"namespace_name": podNamespace,
 		"volume_name":    volumeName,
@@ -171,7 +203,7 @@ func (mm *manager) UnregisterMetricsCollector(targetPath, nodeName string) {
 	podUID, volumeName, _ := util.ParsePodIDVolumeFromTargetpath(targetPath)
 
 	// metricsCollector uses a hash of pod UID and volume name as an identifier.
-	c := NewMetricsCollector("", "", "", "", podUID, volumeName, nil, nil, mm.streamMetrics)
+	c := NewMetricsCollector("", "", "", podUID, volumeName, nil, nil, mm.streamMetrics)
 
 	// Lock the number of registered collectors while we attempt to unregister a collector.
 	mm.mutex.Lock()
@@ -197,8 +229,8 @@ type metricsCollector struct {
 	streamMetrics    bool
 }
 
-// NewMetricsCollector returns a new Collector exposing metrics read from the give path.
-func NewMetricsCollector(socketBasePath, emptyDirBasePath, namespace, podName, podUID, volumeName string, labels map[string]string, clientset clientset.Interface, streamMetrics bool) prometheus.Collector {
+// NewMetricsCollector returns a new Collector exposing metrics read from the given emptyDir path.
+func NewMetricsCollector(emptyDirBasePath, namespace, podName, podUID, volumeName string, labels map[string]string, clientset clientset.Interface, streamMetrics bool) prometheus.Collector {
 	c := &metricsCollector{
 		emptyDirBasePath: emptyDirBasePath,
 		constLabels:      labels,
@@ -214,13 +246,58 @@ func NewMetricsCollector(socketBasePath, emptyDirBasePath, namespace, podName, p
 	c.httpClient = &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", filepath.Join(socketBasePath, SocketName))
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialUnixSocketNoFollow(ctx, emptyDirBasePath, SocketName)
 			},
 		},
 	}
 
 	return c
+}
+
+// dialUnixSocketNoFollow traverses untrusted emptyDir components beneath the
+// emptyDir anchor using O_NOFOLLOW, opens socketName with O_PATH|O_NOFOLLOW,
+// verifies via fstat that the target inode is a Unix domain socket (S_IFSOCK),
+// and connects via /proc/self/fd/<fd>.
+//
+// This prevents a tenant from replacing ".volumes", "<volumeName>", or
+// "metrics.sock" with a symlink to a privileged host Unix socket (e.g.,
+// containerd.sock or csi.sock) and avoids the 108-byte AF_UNIX sun_path limit.
+func dialUnixSocketNoFollow(ctx context.Context, emptyDirBasePath, socketName string) (net.Conn, error) {
+	if emptyDirBasePath == "" {
+		return nil, errors.New("emptyDir base path is empty")
+	}
+
+	anchor, relDirParts, err := util.SplitDirAtEmptyDirAnchor(emptyDirBasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve anchor for %q: %w", emptyDirBasePath, err)
+	}
+
+	volFd, err := util.OpenDirNoFollow(anchor, relDirParts, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(volFd)
+
+	sockFd, err := unix.Openat(volFd, socketName, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open metrics socket %q in %q: %w", socketName, emptyDirBasePath, err)
+	}
+	defer unix.Close(sockFd)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(sockFd, &st); err != nil {
+		return nil, fmt.Errorf("failed to stat metrics socket %q in %q: %w", socketName, emptyDirBasePath, err)
+	}
+	if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		return nil, fmt.Errorf("%w: metrics socket %q in %q", util.ErrSymlinkDetected, socketName, emptyDirBasePath)
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFSOCK {
+		return nil, fmt.Errorf("security error: metrics socket %q in %q is not a Unix domain socket", socketName, emptyDirBasePath)
+	}
+
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d", sockFd))
 }
 
 // Describe emits the description of metrics.
@@ -263,8 +340,9 @@ func (c *metricsCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
+	limitedBodyReader := newLimitedMetricsReader(resp.Body, maxMetricsResponseBytes)
 	if c.streamMetrics {
-		for mf, err := range ProcessMetricsDataAsStream(resp.Body) {
+		for mf, err := range ProcessMetricsDataAsStream(limitedBodyReader) {
 			if err != nil {
 				klog.Errorf("failed to decode metrics data: %v", err)
 				return
@@ -272,7 +350,7 @@ func (c *metricsCollector) Collect(ch chan<- prometheus.Metric) {
 			c.emitMetricFamily(mf, ch)
 		}
 	} else {
-		families, err := ProcessMetricsData(resp.Body)
+		families, err := ProcessMetricsData(limitedBodyReader)
 		if err != nil {
 			klog.Errorf("failed to process metrics data: %v", err)
 
@@ -319,6 +397,45 @@ func ProcessMetricsData(metricsReader io.Reader) (map[string]*dto.MetricFamily, 
 	return metricFamilies, nil
 }
 
+func summaryQuantiles(s *dto.Summary) map[float64]float64 {
+	quantiles := make(map[float64]float64, len(s.GetQuantile()))
+	for _, q := range s.GetQuantile() {
+		if q != nil {
+			quantiles[q.GetQuantile()] = q.GetValue()
+		}
+	}
+	return quantiles
+}
+
+func histogramBuckets(h *dto.Histogram) map[float64]uint64 {
+	buckets := make(map[float64]uint64, len(h.GetBucket()))
+	for _, b := range h.GetBucket() {
+		if b != nil {
+			buckets[b.GetUpperBound()] = b.GetCumulativeCount()
+		}
+	}
+	return buckets
+}
+
+func newConstPrometheusMetric(desc *prometheus.Desc, metricType dto.MetricType, metric *dto.Metric, labelValues []string) (prometheus.Metric, error) {
+	switch metricType {
+	case dto.MetricType_COUNTER:
+		return prometheus.NewConstMetric(desc, prometheus.CounterValue, metric.GetCounter().GetValue(), labelValues...)
+	case dto.MetricType_GAUGE:
+		return prometheus.NewConstMetric(desc, prometheus.GaugeValue, metric.GetGauge().GetValue(), labelValues...)
+	case dto.MetricType_UNTYPED:
+		return prometheus.NewConstMetric(desc, prometheus.UntypedValue, metric.GetUntyped().GetValue(), labelValues...)
+	case dto.MetricType_SUMMARY:
+		s := metric.GetSummary()
+		return prometheus.NewConstSummary(desc, s.GetSampleCount(), s.GetSampleSum(), summaryQuantiles(s), labelValues...)
+	case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
+		h := metric.GetHistogram()
+		return prometheus.NewConstHistogram(desc, h.GetSampleCount(), h.GetSampleSum(), histogramBuckets(h), labelValues...)
+	default:
+		return nil, fmt.Errorf("unknown metric type: %v", metricType)
+	}
+}
+
 // emitMetricFamily iterates MetricFamily, converts metricFamily.Metric to prometheus.Metric, and emits the metric via the given chan.
 func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch chan<- prometheus.Metric) {
 	name := metricFamily.GetName()
@@ -330,7 +447,13 @@ func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch c
 	var cachedLabelNames []string
 
 	for _, metric := range metricFamily.GetMetric() {
-		labels := metric.GetLabel()
+		rawLabels := metric.GetLabel()
+		labels := make([]*dto.LabelPair, 0, len(rawLabels))
+		for _, label := range rawLabels {
+			if _, exists := c.constLabels[label.GetName()]; !exists {
+				labels = append(labels, label)
+			}
+		}
 
 		var desc *prometheus.Desc
 		// Reuse cached prometheus.Desc assuming identical label ordering.
@@ -360,52 +483,12 @@ func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch c
 			labelValues[i] = label.GetValue()
 		}
 
-		switch metricType {
-		case dto.MetricType_COUNTER:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.CounterValue, metric.GetCounter().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_GAUGE:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.GaugeValue, metric.GetGauge().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_UNTYPED:
-			ch <- prometheus.MustNewConstMetric(
-				desc,
-				prometheus.UntypedValue, metric.GetUntyped().GetValue(), labelValues...,
-			)
-
-		case dto.MetricType_SUMMARY:
-			quantiles := make(map[float64]float64, len(metric.GetSummary().GetQuantile()))
-			for _, q := range metric.GetSummary().GetQuantile() {
-				quantiles[q.GetQuantile()] = q.GetValue()
-			}
-			ch <- prometheus.MustNewConstSummary(
-				desc,
-				metric.GetSummary().GetSampleCount(),
-				metric.GetSummary().GetSampleSum(),
-				quantiles, labelValues...,
-			)
-
-		case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
-			buckets := make(map[float64]uint64, len(metric.GetHistogram().GetBucket()))
-			for _, b := range metric.GetHistogram().GetBucket() {
-				buckets[b.GetUpperBound()] = b.GetCumulativeCount()
-			}
-			ch <- prometheus.MustNewConstHistogram(
-				desc,
-				metric.GetHistogram().GetSampleCount(),
-				metric.GetHistogram().GetSampleSum(),
-				buckets, labelValues...,
-			)
-
-		default:
-			klog.Errorf("unknown metric type: %v", metricType)
+		promMetric, err := newConstPrometheusMetric(desc, metricType, metric, labelValues)
+		if err != nil {
+			klog.Errorf("failed to create const metric for %q: %v", name, err)
+			continue
 		}
+		ch <- promMetric
 	}
 }
 

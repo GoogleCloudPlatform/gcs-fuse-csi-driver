@@ -19,6 +19,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,14 +115,13 @@ func validateParamValue(name ParamName, value string) error {
 // parses the configuration, and applies the parameters to the system if they differ
 // from the current values.
 func checkAndApplyKernelParams(kernelParamsFilePath string, pathForParam map[ParamName]string, logPrefix string) error {
-	// Check for file existence to avoid unnecessary parsing attempts. Use Lstat to prevent following symlinks.
-	if _, statErr := os.Lstat(kernelParamsFilePath); statErr != nil {
-		// If file is missing, wait for the next interval.
-		return nil
-	}
-
 	config, err := parseKernelParamsConfig(kernelParamsFilePath)
 	if err != nil {
+		// If the file or its parent directory does not exist yet, wait for the next interval.
+		// Never treat symlink rejections as missing files.
+		if errors.Is(err, os.ErrNotExist) && !IsSymlinkError(err) {
+			return nil
+		}
 		return fmt.Errorf("failed to parse kernel params config: %w", err)
 	}
 

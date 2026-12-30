@@ -73,7 +73,13 @@ func New(mounterPath string) *Mounter {
 }
 
 func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
+	if mc == nil {
+		return status.Error(codes.Internal, "mount config cannot be nil")
+	}
 	mc.EnsureErrWriter()
+	if err := util.ValidateBucketName(mc.BucketName); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	// Start the token server for HostNetwork enabled pods.
 	// For managed sidecar, the token server identity provider is only populated when host network pod ksa feature is opted in.
 	var tokenSource oauth2.TokenSource
@@ -126,10 +132,10 @@ func (m *Mounter) Mount(ctx context.Context, mc *MountConfig) error {
 		args = append(args, fmt.Sprintf("--%s", arg))
 	}
 
-	args = append(args, mc.BucketName)
+	// Terminate option parsing so positional arguments cannot be interpreted as flags.
 	// gcsfuse supports the `/dev/fd/N` syntax
 	// the /dev/fuse is passed as ExtraFiles below, and will always be FD 3
-	args = append(args, "/dev/fd/3")
+	args = append(args, "--", mc.BucketName, "/dev/fd/3")
 
 	cmdName := m.mounterPath
 	if mc.GcsFuseNumaNode >= 0 && numactlAllowed(ctx, mc.GcsFuseNumaNode) {
