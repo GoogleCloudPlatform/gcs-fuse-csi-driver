@@ -579,9 +579,19 @@ func TestNodePublishInvalidBucketNameWithProfiles(t *testing.T) {
 
 	const badVolumeID = "--target=/tmp"
 
-	// The default fake PV has no scan annotations: BuildProfileConfig would fail with a
+	// The fake PV has no scan annotations: BuildProfileConfig would fail with a
 	// different code if bucket validation did not run first.
-	testEnv := initTestNodeServer(t)
+	fakeClient := clientset.NewFakeClientset()
+	fakeClient.CreatePV(clientset.FakePVConfig{SCName: "profile-sc"})
+	fakeClient.CreateSC(clientset.FakeSCConfig{
+		Labels: map[string]string{"gke-gcsfuse/profile": util.TrueStr},
+		Parameters: map[string]string{
+			"fuseFileCacheMediumPriority":           "gpu:ram|lssd,tpu:ram,general_purpose:ram|lssd",
+			"fuseMemoryAllocatableFactor":           "0.7",
+			"fuseEphemeralStorageAllocatableFactor": "0.85",
+		},
+	})
+	testEnv := initTestNodeServerWithCustomClientset(t, fakeClient, false)
 	ns, ok := testEnv.ns.(*nodeServer)
 	if !ok {
 		t.Fatalf("testEnv.ns type = %T, want *nodeServer", testEnv.ns)
