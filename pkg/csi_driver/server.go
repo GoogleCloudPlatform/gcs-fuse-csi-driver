@@ -18,6 +18,7 @@ limitations under the License.
 package driver
 
 import (
+	"errors"
 	"net"
 	"sync"
 
@@ -51,37 +52,9 @@ type nonBlockingGRPCServer struct {
 }
 
 func (s *nonBlockingGRPCServer) Start(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, ms mounter.MounterServer) {
-	s.wg.Add(1)
-
-	go s.serve(endpoint, ids, cs, ns, ms)
-}
-
-func (s *nonBlockingGRPCServer) Wait() {
-	s.wg.Wait()
-}
-
-func (s *nonBlockingGRPCServer) Stop() {
-	s.server.GracefulStop()
-}
-
-func (s *nonBlockingGRPCServer) ForceStop() {
-	s.server.Stop()
-}
-
-func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, ms mounter.MounterServer) {
-	defer s.wg.Done()
-
-	scheme, addr, err := util.ParseEndpoint(endpoint, true)
-	if err != nil {
-		klog.Fatalf("failed to parse endpoint %v", err)
-	}
-
-	klog.Infof("Start listening with scheme %v, addr %v", scheme, addr)
-	listener, err := net.Listen(scheme, addr)
-	if err != nil {
-		klog.Fatalf("Failed to listen: %v", err)
-	}
-
+	// The server is built here rather than in serve so that it exists as soon as
+	// Start returns. A SIGTERM that arrives while serve is still reaching its own
+	// assignment would otherwise leave Stop dereferencing a nil server.
 	opts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(logGRPC),
 	}
@@ -101,10 +74,48 @@ func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 		mounter.RegisterMounterServer(server, ms)
 	}
 
+	s.wg.Add(1)
+
+	go s.serve(endpoint)
+}
+
+func (s *nonBlockingGRPCServer) Wait() {
+	s.wg.Wait()
+}
+
+func (s *nonBlockingGRPCServer) Stop() {
+	if s.server == nil {
+		return
+	}
+	s.server.GracefulStop()
+}
+
+func (s *nonBlockingGRPCServer) ForceStop() {
+	if s.server == nil {
+		return
+	}
+	s.server.Stop()
+}
+
+func (s *nonBlockingGRPCServer) serve(endpoint string) {
+	defer s.wg.Done()
+
+	scheme, addr, err := util.ParseEndpoint(endpoint, true)
+	if err != nil {
+		klog.Fatalf("failed to parse endpoint %v", err)
+	}
+
+	klog.Infof("Start listening with scheme %v, addr %v", scheme, addr)
+	listener, err := net.Listen(scheme, addr)
+	if err != nil {
+		klog.Fatalf("Failed to listen: %v", err)
+	}
+
 	klog.Infof("Listening for connections on address: %#v", listener.Addr())
 
-	err = server.Serve(listener)
-	if err != nil {
+	// Shutdown can win the race against listening, which Serve reports rather
+	// than treats as a failure.
+	if err := s.server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		klog.Fatal(err.Error())
 	}
 }
