@@ -26,6 +26,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/util"
 	"github.com/googlecloudplatform/gcs-fuse-csi-driver/pkg/webhook"
@@ -288,6 +290,22 @@ func parseVolumeAttributes(fuseMountOptions []string, volumeContext map[string]s
 	return fuseMountOptions, userSpecifiedIdentityProvider, skipCSIBucketAccessCheck, disableMetricsCollection, optInHostnetworkKSA, nil
 }
 
+// extractAndValidateBucketName resolves the GCS bucket name from volumeID or
+// ephemeral volumeContext and validates it against Cloud Storage naming rules.
+func extractAndValidateBucketName(volumeID string, vc map[string]string) (string, error) {
+	bucketName := parseVolumeID(volumeID)
+	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
+		bucketName = vc[VolumeContextKeyBucketName]
+		if len(bucketName) == 0 {
+			return "", fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
+		}
+	}
+	if err := util.ValidateBucketName(bucketName); err != nil {
+		return "", err
+	}
+	return bucketName, nil
+}
+
 // parseRequestArguments parses arguments from given NodePublishVolumeRequest.
 func parseRequestArguments(req *csi.NodePublishVolumeRequest) (string, string, string, []string, bool, bool, bool, error) {
 	targetPath := req.GetTargetPath()
@@ -296,12 +314,9 @@ func parseRequestArguments(req *csi.NodePublishVolumeRequest) (string, string, s
 	}
 
 	vc := req.GetVolumeContext()
-	bucketName := parseVolumeID(req.GetVolumeId())
-	if vc[VolumeContextKeyEphemeral] == util.TrueStr {
-		bucketName = vc[VolumeContextKeyBucketName]
-		if len(bucketName) == 0 {
-			return "", "", "", nil, false, false, false, fmt.Errorf("NodePublishVolume VolumeContext %q must be provided for ephemeral storage", VolumeContextKeyBucketName)
-		}
+	bucketName, err := extractAndValidateBucketName(req.GetVolumeId(), vc)
+	if err != nil {
+		return "", "", "", nil, false, false, false, err
 	}
 	fuseMountOptions := []string{}
 	if req.GetReadonly() {
@@ -381,14 +396,24 @@ func putExitFile(pod *corev1.Pod, targetPath string) error {
 		}
 
 		exitFilePath := filepath.Dir(emptyDirBasePath) + "/exit"
-		f, err := os.Create(exitFilePath)
-		if err != nil {
-			return fmt.Errorf("failed to put the exit file: %w", err)
-		}
-		f.Close()
+		exitParentDir := filepath.Dir(exitFilePath)
 
-		err = os.Chown(exitFilePath, webhook.NobodyUID, webhook.NobodyGID)
+		// Pin the parent directory by opening its file descriptor with O_DIRECTORY and O_NOFOLLOW.
+		// This locks the parent directory inode in memory, preventing concurrent TOCTOU symlink-swapping
+		// attacks during subsequent relative operations (using unix.Openat).
+		parentFd, err := unix.Open(exitParentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 		if err != nil {
+			return fmt.Errorf("failed to open parent directory %q: %w", exitParentDir, err)
+		}
+		defer unix.Close(parentFd)
+
+		fd, err := unix.Openat(parentFd, filepath.Base(exitFilePath), unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW, 0644)
+		if err != nil {
+			return fmt.Errorf("failed to securely open exit file: %w", err)
+		}
+		f := os.NewFile(uintptr(fd), exitFilePath)
+		defer f.Close()
+		if err := f.Chown(webhook.NobodyUID, webhook.NobodyGID); err != nil {
 			return fmt.Errorf("failed to change ownership on the exit file: %w", err)
 		}
 	}
@@ -396,11 +421,17 @@ func putExitFile(pod *corev1.Pod, targetPath string) error {
 	return nil
 }
 
+func symlinkOrInternalCode(err error) codes.Code {
+	if util.IsSymlinkError(err) {
+		return codes.PermissionDenied
+	}
+	return codes.Internal
+}
+
 func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (codes.Code, error) {
-	code := codes.Internal
 	cs, err := getSidecarContainerStatus(isInitContainer, pod)
 	if err != nil {
-		return code, err
+		return codes.Internal, err
 	}
 
 	// the sidecar container has not started, skip the check
@@ -410,24 +441,37 @@ func checkGcsFuseErr(isInitContainer bool, pod *corev1.Pod, targetPath string) (
 
 	emptyDirBasePath, err := util.PrepareEmptyDir(targetPath, false)
 	if err != nil {
-		return code, fmt.Errorf("failed to get emptyDir path: %w", err)
+		return symlinkOrInternalCode(err), fmt.Errorf("failed to get emptyDir path: %w", err)
 	}
 
-	klog.V(4).Infof("checkGcsFuseErr read file %s", emptyDirBasePath+"/error")
+	errorFilePath := filepath.Join(emptyDirBasePath, util.ErrorFileName)
+	klog.V(4).Infof("[Pod %v/%v] checking sidecar container error status", pod.Namespace, pod.Name)
 
-	errMsg, err := os.ReadFile(emptyDirBasePath + "/error")
-	if err != nil && !os.IsNotExist(err) {
-		return code, fmt.Errorf("failed to open error file %q: %w", emptyDirBasePath+"/error", err)
+	errMsg, err := extractErrorMsgFromGcsFuseErrorFile(errorFilePath)
+	if err != nil {
+		return symlinkOrInternalCode(err), err
 	}
 
-	return extractErrorFromGcsFuseErrorFile(errMsg, err)
+	return extractErrorFromGcsFuseErrorFile(errMsg)
 }
 
-func extractErrorFromGcsFuseErrorFile(errMsg []byte, err error) (codes.Code, error) {
-	if err != nil && !os.IsNotExist(err) {
-		return codes.Internal, fmt.Errorf("error occurred while trying to read gcsfuse error file: %w", err)
+func extractErrorMsgFromGcsFuseErrorFile(errorFilePath string) ([]byte, error) {
+	// Traverse every untrusted directory component below the emptyDir anchor (including
+	// ".volumes" and "<vol>") and open the error file with O_NOFOLLOW to prevent both
+	// middle-component symlink bypasses and TOCTOU symlink-swapping attacks.
+	errMsg, err := util.SafeReadFileNoFollow(errorFilePath, util.MaxEmptyDirReadBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !util.IsSymlinkError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read error file %q: %w", errorFilePath, err)
 	}
-	if err == nil && len(errMsg) > 0 {
+
+	return errMsg, nil
+}
+
+func extractErrorFromGcsFuseErrorFile(errMsg []byte) (codes.Code, error) {
+	if len(errMsg) > 0 {
 		// TODO: We need a standard for scraping errors from GCSFuse.
 		// A change in string format in GCSFuse would break this function.
 		// If we are aware of such change, its also tedious to catch and
@@ -551,17 +595,31 @@ func PutFlagsFromDriverToTargetPath(flagMap map[string]string, targetPath string
 	absolutePath := filepath.Dir(emptyDirBasePath) + "/" + fileName
 	klog.V(4).Infof("Writing flags needed for gcsfuse defaulting logic to file %q: %v", absolutePath, flagMap)
 
-	// This file is truncated/cleared if it already exists.
-	f, err := os.Create(absolutePath)
+	parentDir := filepath.Dir(emptyDirBasePath)
+
+	// Walk the untrusted components below the trusted emptyDir anchor with O_NOFOLLOW,
+	// pinning the parent directory fd to prevent middle-component and TOCTOU symlink attacks.
+	anchor, relDirParts, err := util.SplitDirAtEmptyDirAnchor(parentDir)
 	if err != nil {
-		return fmt.Errorf("failed to create defaulting-flag file: %w", err)
+		return fmt.Errorf("failed to resolve anchor for %q: %w", parentDir, err)
 	}
+	parentFd, err := util.OpenDirNoFollow(anchor, relDirParts, false, 0)
+	if err != nil {
+		return fmt.Errorf("failed to open parent directory %q: %w", parentDir, err)
+	}
+	defer unix.Close(parentFd)
+
+	fd, err := unix.Openat(parentFd, filepath.Base(fileName), unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to securely open defaulting-flag file: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), absolutePath)
+	defer f.Close()
+
 	content := prepareFileContentFromFlagMap(flagMap)
 	if _, err := f.WriteString(content); err != nil {
 		return fmt.Errorf("failed to write defaulting-flag file: %w", err)
 	}
-
-	f.Close()
 
 	return nil
 }
