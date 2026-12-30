@@ -114,8 +114,9 @@ else
         CLUSTER_NAME := $(shell echo "$(IDENTITY_PROVIDER)" | awk -F/ '{print $$10}')
     endif
     export CLUSTER_NAME
-    # Use jq to extract CA Bundle specifically for the current GKE context
-    CA_BUNDLE ?= $(shell kubectl config view --raw -o json | jq '.clusters[]' | jq "select(.name == \"$(shell kubectl config current-context)\")" | jq '.cluster."certificate-authority-data"' | head -n 1)
+    # Read the cluster CA from kubeconfig, falling back to kube-root-ca.crt when
+    # DNS-endpoint clusters omit certificate-authority-data.
+    CA_BUNDLE ?= $(shell ca=$$(kubectl config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'); if [ -z "$$ca" ]; then ca=$$(kubectl get configmap kube-root-ca.crt -n kube-system -o jsonpath='{.data.ca\.crt}' | base64 | tr -d '\n'); fi; echo "$$ca")
     # Derive Identity Pool from Project ID
     IDENTITY_POOL ?= ${PROJECT}.svc.id.goog
 endif
@@ -345,6 +346,7 @@ uninstall:
 	./deploy/base/webhook/manage-validating_admission_policy.sh --uninstall
 
 generate-spec-yaml:
+	@if [ -z "${CA_BUNDLE}" ] || [ "${CA_BUNDLE}" = "null" ]; then echo "Error: CA_BUNDLE is empty." >&2; exit 1; fi
 	mkdir -p ${BINDIR}
 	./deploy/install-kustomize.sh
 	cd ./deploy/overlays/${OVERLAY}; ${BINDIR}/kustomize edit set image gke.gcr.io/gcs-fuse-csi-driver=${DRIVER_IMAGE}:${STAGINGVERSION};
