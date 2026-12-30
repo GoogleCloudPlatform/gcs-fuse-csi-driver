@@ -3191,6 +3191,14 @@ func TestProfilesV2PodMutation(t *testing.T) {
 		&corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: "pvc-no-sc", Namespace: testNamespace},
 		},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-missing-checkpointing", Namespace: testNamespace},
+			Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("gcsfusecsi-checkpointing")},
+		},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-missing-custom", Namespace: testNamespace},
+			Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("custom-missing")},
+		},
 	}
 
 	testCases := []struct {
@@ -3202,6 +3210,7 @@ func TestProfilesV2PodMutation(t *testing.T) {
 		includeInlineCSI  bool
 		wantProfileLabel  bool
 		wantGate          bool
+		wantErrSubstr     string
 	}{
 		{
 			name:             "V1 adds scheduling gate",
@@ -3236,6 +3245,31 @@ func TestProfilesV2PodMutation(t *testing.T) {
 			enableSharedMount: true,
 			pvcNames:          []string{"shared-pvc"},
 			wantProfileLabel:  true,
+		},
+		{
+			name:           "rejects missing built-in StorageClass",
+			enableProfiles: true,
+			pvcNames:       []string{"pvc-missing-checkpointing"},
+			wantErrSubstr:  `built-in profile StorageClass "gcsfusecsi-checkpointing" not found`,
+		},
+		{
+			name:           "rejects missing built-in StorageClass after a found profile PVC",
+			enableProfiles: true,
+			pvcNames:       []string{"pvc-train", "pvc-missing-checkpointing"},
+			wantErrSubstr:  `built-in profile StorageClass "gcsfusecsi-checkpointing" not found`,
+		},
+		{
+			name:              "rejects missing built-in StorageClass after a shared mount PVC",
+			enableProfiles:    true,
+			enableProfilesV2:  true,
+			enableSharedMount: true,
+			pvcNames:          []string{"shared-pvc", "pvc-missing-checkpointing"},
+			wantErrSubstr:     `built-in profile StorageClass "gcsfusecsi-checkpointing" not found`,
+		},
+		{
+			name:           "allows missing non-built-in StorageClass",
+			enableProfiles: true,
+			pvcNames:       []string{"pvc-missing-custom"},
 		},
 	}
 
@@ -3297,6 +3331,21 @@ func TestProfilesV2PodMutation(t *testing.T) {
 					Object:    runtime.RawExtension{Raw: serialize(t, pod)},
 				},
 			})
+			if tc.wantErrSubstr != "" {
+				if got.Allowed {
+					t.Fatalf("Handle() allowed request, want denial containing %q", tc.wantErrSubstr)
+				}
+				if got.Result == nil {
+					t.Fatal("Handle() denied request without a status")
+				}
+				if got.Result.Code != http.StatusServiceUnavailable {
+					t.Errorf("Handle() status code = %d, want %d", got.Result.Code, http.StatusServiceUnavailable)
+				}
+				if !strings.Contains(got.Result.Message, tc.wantErrSubstr) {
+					t.Errorf("Handle() Result = %+v, want substring %q", got.Result, tc.wantErrSubstr)
+				}
+				return
+			}
 			if !got.Allowed {
 				t.Fatalf("Handle() denied request: %+v", got.Result)
 			}

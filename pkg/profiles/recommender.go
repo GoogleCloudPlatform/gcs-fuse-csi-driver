@@ -19,6 +19,7 @@ package profiles
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -139,13 +140,15 @@ type nodeDetails struct {
 
 // podDetails holds a parsed summary of information about a Pod that are relevant to the recommender.
 type podDetails struct {
-	containerLimits      *parsedResourceList
-	namespace            string
-	name                 string // The name of the Pod.
-	containerName        string // The name of the container (sidecar or mounter).
-	labels               map[string]string
-	statCacheVolumeCount *int // Stat cache volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
-	lssdVolumeCount      *int // LSSD volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
+	containerLimits            *parsedResourceList
+	namespace                  string
+	name                       string // The name of the Pod.
+	containerName              string // The name of the container (sidecar or mounter).
+	labels                     map[string]string
+	statCacheVolumeCount       *int // Stat cache volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
+	lssdVolumeCount            *int // LSSD volume count in the Pod, filled in when SplitCacheBudgets logs the final recommendation.
+	hasEphemeralFileCacheMount bool
+	hasRAMFileCacheMount       bool
 }
 
 // scDetails holds a parsed summary of information about a StorageClass that are relevant to the recommender.
@@ -208,17 +211,17 @@ type BuildProfileConfigParams struct {
 // LSSD file cache on zonal buckets. Returns false when LSSD file cache won't be recommended
 // or the user already overrode the file cache.
 func (c *ProfileConfig) NeedsBucketLocationType(userMountOptions []string) bool {
-	if c == nil || !c.useProfilesV2 || c.nodeDetails == nil || c.scDetails == nil || c.customFileCacheEnabled() {
+	if c == nil || !c.useProfilesV2 || c.nodeDetails == nil || c.scDetails == nil || c.podDetails == nil || c.customFileCacheEnabled() {
 		return false
 	}
-	if c.nodeDetails.nodeType == nodeTypeTPU || !c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation {
+	if c.nodeDetails.nodeType == nodeTypeTPU || !c.nodeDetails.hasLocalSSDEphemeralStorageAnnotation || !c.podDetails.hasEphemeralFileCacheMount {
 		return false
 	}
 	if !slices.Contains(c.scDetails.fileCacheMediumPriority[c.nodeDetails.nodeType], util.MediumLSSD) {
 		return false
 	}
 	var containerEphemeralLimit int64
-	if c.podDetails != nil && c.podDetails.containerLimits != nil {
+	if c.podDetails.containerLimits != nil {
 		containerEphemeralLimit = c.podDetails.containerLimits.ephemeralStorageBytes
 	}
 	if c.nodeDetails.nodeAllocatables == nil || calculateFuseResourceBudget(c.nodeDetails.nodeAllocatables.ephemeralStorageBytes, c.scDetails.fuseEphemeralStorageAllocatableFactor, containerEphemeralLimit) <= 0 {
@@ -464,6 +467,11 @@ func BuildProfileConfig(params *BuildProfileConfigParams) (*ProfileConfig, error
 	sc, err := params.Clientset.GetSC(scName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if profilesutil.IsBuiltInProfile(scName) {
+				// Built-in profile StorageClasses can briefly disappear while being recreated
+				// during upgrades; retry via Unavailable instead of mounting without profiles.
+				return nil, status.Errorf(codes.Unavailable, "built-in profile StorageClass %q not found: %v", scName, err)
+			}
 			klog.V(6).Infof("sc %q not found: %v, disabling profiles feature for this volume", scName, err)
 			return nil, nil
 		}
@@ -970,12 +978,20 @@ func recommendFileCacheSizeAndMedium(required int64, override *int64, config *Pr
 		case util.MediumRAM:
 			// Check if the required file cache bytes fit into the available memory (RAM) medium.
 			if required <= memoryBudget {
+				if !config.podDetails.hasRAMFileCacheMount {
+					klog.Warningf("Medium %q skipped for Pod %s/%s container %q: missing file cache mount %q.", medium, config.podDetails.namespace, config.podDetails.name, config.podDetails.containerName, webhook.SidecarContainerFileCacheRamDiskVolumeMountPath)
+					break
+				}
 				return required, medium, nil
 			}
 		case util.MediumLSSD:
 			if config.nodeDetails.nodeType == nodeTypeTPU {
 				if config.useProfilesV2 {
 					klog.Warningf("Medium %q on node type %q is not supported, skipping medium.", medium, config.nodeDetails.nodeType)
+					break
+				}
+				if !config.podDetails.hasRAMFileCacheMount {
+					klog.Warningf("Medium %q skipped on TPU fallback for Pod %s/%s container %q: missing file cache mount %q.", util.MediumRAM, config.podDetails.namespace, config.podDetails.name, config.podDetails.containerName, webhook.SidecarContainerFileCacheRamDiskVolumeMountPath)
 					break
 				}
 				// The customer may have accidentally put LSSD in the priority list for TPU. Fallback to RAM, since it's the only option.
@@ -987,6 +1003,10 @@ func recommendFileCacheSizeAndMedium(required int64, override *int64, config *Pr
 			}
 			if !config.nodeDetails.hasLocalSSDEphemeralStorageAnnotation {
 				klog.Warningf("Medium %q skipped on node type %q: Node annotation %q is not 'true'.", medium, config.nodeDetails.nodeType, ephemeralStorageLocalSSDLabelKey)
+				break
+			}
+			if !config.podDetails.hasEphemeralFileCacheMount {
+				klog.Warningf("Medium %q skipped for Pod %s/%s container %q: missing file cache mount %q.", medium, config.podDetails.namespace, config.podDetails.name, config.podDetails.containerName, webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath)
 				break
 			}
 			// Check if the required file cache bytes fit into the available ephemeral storage medium.
@@ -1194,50 +1214,59 @@ func buildNodeDetails(node *corev1.Node) (*nodeDetails, error) {
 	}, nil
 }
 
-// buildPodDetails extracts resource limit information for the container
-// from a given corev1.Pod. The isInitContainer boolean specifies whether to look
-// within the Pod's InitContainers or its Containers.
-// It uses getContainerResourceRequirements to find the container's resource requirements
-// and then calls parseResourceList to process the Limits.
-// It returns a pointer to a podDetails struct or an error if parsing the resource limits fails.
+// buildPodDetails extracts resource limits and writable file cache mounts for the
+// target container (InitContainers when isInitContainer is true, else Containers).
 func buildPodDetails(isInitContainer bool, containerName string, pod *corev1.Pod) (*podDetails, error) {
-	// Get the container limits from the Pod.
-	containerLimits, err := parseResourceList(getContainerResourceRequirements(isInitContainer, pod, containerName).Limits)
+	if pod == nil {
+		return nil, fmt.Errorf("pod cannot be nil")
+	}
+	container := findContainer(isInitContainer, pod, containerName)
+	var limits corev1.ResourceList
+	var hasEphemeralMount, hasRAMMount bool
+	if container != nil {
+		limits = container.Resources.Limits
+		for _, vm := range container.VolumeMounts {
+			if vm.ReadOnly {
+				continue
+			}
+			switch filepath.Clean(vm.MountPath) {
+			case webhook.SidecarContainerFileCacheEphemeralDiskVolumeMountPath:
+				hasEphemeralMount = true
+			case webhook.SidecarContainerFileCacheRamDiskVolumeMountPath:
+				hasRAMMount = true
+			}
+		}
+	}
+	containerLimits, err := parseResourceList(limits)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse gcsfuse container resource list from pod %q: %v", pod.Name, err)
 	}
 
 	return &podDetails{
-		namespace:       pod.Namespace,
-		name:            pod.Name,
-		containerName:   containerName,
-		containerLimits: containerLimits,
-		labels:          pod.Labels,
+		namespace:                  pod.Namespace,
+		name:                       pod.Name,
+		containerName:              containerName,
+		containerLimits:            containerLimits,
+		labels:                     pod.Labels,
+		hasEphemeralFileCacheMount: hasEphemeralMount,
+		hasRAMFileCacheMount:       hasRAMMount,
 	}, nil
 }
 
-// getContainerResourceRequirements finds the corev1.ResourceRequirements for the
-// specified container within a provided corev1.Pod.
-// The isInitContainer flag dictates whether the function searches in pod.Spec.InitContainers
-// or pod.Spec.Containers.
-func getContainerResourceRequirements(isInitContainer bool, pod *corev1.Pod, containerName string) corev1.ResourceRequirements {
+func findContainer(isInitContainer bool, pod *corev1.Pod, containerName string) *corev1.Container {
 	if pod == nil {
-		return corev1.ResourceRequirements{}
+		return nil
 	}
-
-	var containers []corev1.Container
+	containers := pod.Spec.Containers
 	if isInitContainer {
 		containers = pod.Spec.InitContainers
-	} else {
-		containers = pod.Spec.Containers
 	}
-
-	for _, container := range containers {
-		if container.Name == containerName {
-			return container.Resources
+	for i := range containers {
+		if containers[i].Name == containerName {
+			return &containers[i]
 		}
 	}
-	return corev1.ResourceRequirements{}
+	return nil
 }
 
 // buildSCDetails extracts and validates parameters from a Kubernetes StorageClass

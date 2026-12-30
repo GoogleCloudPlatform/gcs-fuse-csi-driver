@@ -253,7 +253,7 @@ func (si *SidecarInjector) Handle(ctx context.Context, req admission.Request) ad
 		if si.Config.EnableGcsfuseProfiles {
 			profilesEnabled, err := si.IsGCSFuseProfilesEnabled(pod)
 			if err != nil {
-				return admission.Errored(http.StatusBadRequest, err)
+				return admission.Errored(http.StatusServiceUnavailable, err)
 			}
 			if profilesEnabled {
 				if err := ModifyPodSpecForGCSFuseProfiles(pod, false, true, si.Config.EnableGcsfuseProfilesV2); err != nil {
@@ -404,7 +404,7 @@ func (si *SidecarInjector) Handle(ctx context.Context, req admission.Request) ad
 		// Handle gcsfuse profiles spec modifications if using gcsfuse profile enabled buckets
 		profilesEnabled, err := si.IsGCSFuseProfilesEnabled(pod)
 		if err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
+			return admission.Errored(http.StatusServiceUnavailable, err)
 		}
 		if profilesEnabled {
 			klog.Infof("Pod %s/%s (generateName %q) has a volume using gcsfuse profiles", pod.Namespace, pod.Name, pod.GenerateName)
@@ -571,6 +571,11 @@ func (si *SidecarInjector) profileStorageClass(namespace string, volume corev1.V
 	sc, err := si.ScLister.Get(scName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if putil.IsBuiltInProfile(scName) {
+				// Built-in profile StorageClasses can briefly disappear while being recreated
+				// during upgrades; reject Pod creation so it does not miss profile config.
+				return nil, fmt.Errorf("built-in profile StorageClass %q not found: %w", scName, err)
+			}
 			klog.Warningf("failed to determine if the storage class is using the profiles feature: sc %q was not found", scName)
 			return nil, nil
 		}
@@ -586,16 +591,18 @@ func (si *SidecarInjector) profileStorageClass(namespace string, volume corev1.V
 
 // IsGCSFuseProfilesEnabled checks if any volume is using the gcsfuse profiles feature.
 func (si *SidecarInjector) IsGCSFuseProfilesEnabled(pod *corev1.Pod) (bool, error) {
+	var enabled bool
 	for _, volume := range pod.Spec.Volumes {
 		sc, err := si.profileStorageClass(pod.Namespace, volume)
 		if err != nil {
 			return false, err
 		}
 		if sc != nil {
-			return true, nil
+			// Keep scanning so a missing built-in SC on a later volume still rejects the Pod; metadata prefetch checks each volume's SC and ignores lookup errors.
+			enabled = true
 		}
 	}
-	return false, nil
+	return enabled, nil
 }
 
 // VolumeExists checks if a volume with a specific name already exists in the pod's volumes

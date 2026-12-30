@@ -43,6 +43,10 @@ const (
 	LabelProfile = AnnotationPrefix + "/profile"
 
 	ScanOverride = "override"
+
+	BuiltInProfileTrainingSC      = "gcsfusecsi-training"
+	BuiltInProfileServingSC       = "gcsfusecsi-serving"
+	BuiltInProfileCheckpointingSC = "gcsfusecsi-checkpointing"
 )
 
 var (
@@ -156,4 +160,14 @@ func IsProfile(sc *storagev1.StorageClass) bool {
 		return true
 	}
 	return false
+}
+
+// IsBuiltInProfile returns true if scName is one of the built-in profile StorageClasses.
+func IsBuiltInProfile(scName string) bool {
+	switch scName {
+	case BuiltInProfileTrainingSC, BuiltInProfileServingSC, BuiltInProfileCheckpointingSC:
+		return true
+	default:
+		return false
+	}
 }
