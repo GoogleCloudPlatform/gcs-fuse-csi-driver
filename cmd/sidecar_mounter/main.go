@@ -83,7 +83,7 @@ func main() {
 		// 2. memory usage peak.
 		time.Sleep(1500 * time.Millisecond)
 		mc := sidecarmounter.NewMountConfig(sp, flagsFromDriver)
-		if mc.EnableCloudProfilerForSidecar {
+		if mc != nil && mc.EnableCloudProfilerForSidecar {
 			cfg := profiler.Config{
 				Service: "gke-gcsfuse-sidecar",
 			}
